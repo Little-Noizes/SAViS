@@ -1,0 +1,586 @@
+/*
+ * SAViS headset page: one loudspeaker's hedgehog at the mic, in see-through.
+ *
+ * Steps ("state"):
+ *   scan     : wait for the headset's scan of the room (WebXR planes)
+ *   scanAsk  : none came: offer to scan now
+ *   mic, spk : two touched points. The heading comes from the direct sound (hedgehog.js)
+ *   view     : the hedgehog. Both hands pinched and pulled apart = bigger
+ *   sweep    : the sweep's settings, and play it from the laptop
+ *
+ * Touching a point uses the method that worked on the headset with ESpheraVision: right index
+ * finger on the point, quick pinch with the left hand, and the point is where the finger was last
+ * held still (geometry.js, stablePoint). Nothing depends on holding a pinch for a set time.
+ *
+ * Address options: ?sim (this screen, made-up room), ?floor=-40 (dB at which a spike has no
+ * length), ?r=0.05 (metres from the top of the mic to its middle), ?beep=0, ?size=0.6
+ */
+import * as THREE from './vendor/three/three.module.min.js';
+import { stablePoint, panelTarget, panelStep, angleSeen } from './geometry.js';
+import { surfaceFromPlane, usablePlane, scanChanged, describeSurfaces, boxRoom, flatBasis, surfaceCorners } from './room.js';
+import { registerSpeaker, toWorld, modelTake, traceArrivals, spikeLength, resized, bodyShape, madeUpRoom, SPEED, SIZE_MIN, SIZE_MAX } from './hedgehog.js';
+import { DEFAULTS, ROWS, change, advice, totalSeconds } from './sweep.js';
+
+const VERSION = '0.1.0';
+const query = new URLSearchParams(location.search);
+const num = (k, d) => { const v = parseFloat(query.get(k)); return Number.isFinite(v) ? v : d; };
+const SIM = query.has('sim');
+const MIC_RADIUS = num('r', 0.05);
+const FLOOR_DB = Math.min(-10, Math.max(-60, num('floor', -40)));
+const BEEP = query.get('beep') !== '0';
+const SLOW = 150;                         // replay: how many times slower than real
+const $ = (id) => document.getElementById(id);
+const V = (a) => new THREE.Vector3(a[0], a[1], a[2]);
+const A = (v) => [v.x, v.y, v.z];
+
+/* colours by delay after the direct sound, readable over a camera picture */
+const BANDS = [
+  { until: 1, color: 0xffffff, name: 'direct' },
+  { until: 5, color: 0xff9a3c, name: 'to 5 ms' },
+  { until: 20, color: 0xff5c9a, name: 'to 20 ms' },
+  { until: 80, color: 0x35c8d8, name: 'to 80 ms' },
+  { until: Infinity, color: 0x9a86ff, name: 'later' },
+];
+const band = (t) => BANDS.find((b) => t < b.until);
+const css = (c) => '#' + c.toString(16).padStart(6, '0');
+const SURFACE_WORDS = { floor: 'floor', ceiling: 'ceiling', wall: 'wall' };
+
+let renderer, scene, camera, panel, panelCanvas, panelTex, probeDot, world, hog, audio = null;
+let state = 'idle', message = '', flash = null, panelDirty = true, panelPlaced = false, panelMoving = false, heading = null;
+let points = {}, reg = null, take = null, takes = [], takeIndex = -1, matches = [], surfaces = [], scanned = [], madeUp = false;
+let size = Math.min(SIZE_MAX, Math.max(SIZE_MIN, num('size', 0.6))), viewMode = 0, pinch = null, replay = null;
+let lastFrame = 0, lastRead = -1e9, scanT0 = 0, canCapture = false, captureAsked = false, planesGiven = false;
+let settings = { ...DEFAULTS }, server = null, lastTakeFile = null, settingsTouched = false;
+const VIEWS = ['Spikes', 'Body', 'Both'];
+const inputs = [null, null], pressed = [null, null], controllers = [], hands = [], beams = [], hover = [null, null];
+const probeBuf = [];
+let buttons = [];
+
+/* ------------------------------------------------------------ set-up */
+
+function status(text, bad = false) { $('status').textContent = text; $('status').className = bad ? 'err' : ''; }
+function fail(err) { console.error(err); message = `Error: ${err && err.message ? err.message : err}`; panelDirty = true; status(message, true); }
+window.addEventListener('error', (e) => fail(e.error || e.message));
+window.addEventListener('unhandledrejection', (e) => fail(e.reason));
+
+function init() {
+  if (renderer) return;
+  renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  renderer.setPixelRatio(window.devicePixelRatio || 1);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setClearColor(0x000000, 0);
+  renderer.xr.enabled = true;
+  renderer.domElement.id = 'view';
+  document.body.appendChild(renderer.domElement);
+  scene = new THREE.Scene();
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x707880, 2.4));
+  const sun = new THREE.DirectionalLight(0xffffff, 1.2); sun.position.set(1, 3, 2); scene.add(sun);
+  camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.01, 60);
+  world = new THREE.Group(); scene.add(world);
+  probeDot = new THREE.Mesh(new THREE.SphereGeometry(0.006, 16, 12), new THREE.MeshBasicMaterial({ color: 0x4aa8ff }));
+  probeDot.visible = false; scene.add(probeDot);
+  panelCanvas = document.createElement('canvas'); panelCanvas.width = 1024; panelCanvas.height = 900;
+  panelTex = new THREE.CanvasTexture(panelCanvas); panelTex.colorSpace = THREE.SRGBColorSpace;
+  panel = new THREE.Mesh(new THREE.PlaneGeometry(0.46, 0.46 * 900 / 1024), new THREE.MeshBasicMaterial({ map: panelTex, transparent: true, depthTest: false, depthWrite: false }));
+  panel.renderOrder = 20; scene.add(panel);
+  for (let i = 0; i < 2; i++) {
+    const c = renderer.xr.getController(i);
+    c.addEventListener('connected', (e) => { inputs[i] = { hand: e.data.handedness, isHand: !!e.data.hand }; panelDirty = true; });
+    c.addEventListener('disconnected', () => { inputs[i] = null; release(i); pressed[i] = null; });
+    c.addEventListener('selectstart', () => onDown(i));
+    c.addEventListener('selectend', () => onUp(i));
+    scene.add(c); controllers.push(c);
+    const h = renderer.xr.getHand(i); scene.add(h); hands.push(h);
+    const beam = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -1)]),
+      new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.7, depthTest: false }));
+    beam.renderOrder = 21; beam.visible = false; c.add(beam); beams.push(beam);
+  }
+  window.addEventListener('resize', () => {
+    if (renderer.xr.isPresenting) return;
+    camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+}
+
+function tone(ok) {
+  if (!BEEP || !audio) return;
+  const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+  o.frequency.value = ok ? 880 : 240;
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.12, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.12);
+  o.connect(g); g.connect(audio.destination); o.start(t); o.stop(t + 0.2);
+}
+function say(text, ok = true) { flash = { text, ok, until: performance.now() + 2000 }; panelDirty = true; }
+function go(next, text = '') { state = next; message = text; panelDirty = true; }
+
+/* ------------------------------------------------------------ hands */
+
+// Where a hand is pinching (or the controller is), for the size gesture.
+function gripPoint(i) {
+  if (inputs[i] && inputs[i].isHand) {
+    const j = hands[i].joints, a = j && j['index-finger-tip'], b = j && j['thumb-tip'];
+    if (a && b && a.visible && b.visible) return a.position.clone().add(b.position).multiplyScalar(0.5);
+  }
+  return controllers[i].position.clone();
+}
+function probePoint() {
+  for (let i = 0; i < 2; i++) {
+    if (!inputs[i] || inputs[i].hand !== 'right') continue;
+    if (inputs[i].isHand) { const j = hands[i].joints && hands[i].joints['index-finger-tip']; return j && j.visible ? j.position : null; }
+    return controllers[i].visible ? controllers[i].position : null;
+  }
+  return null;
+}
+const usingHands = () => !inputs.some((i) => i && !i.isHand);
+const gap = () => gripPoint(0).distanceTo(gripPoint(1));
+
+function onDown(i) {
+  pressed[i] = { button: hover[i], still: stablePoint(probeBuf, performance.now(), { window: stillWindow() }) };
+  if (state === 'view' && pressed[0] && pressed[1] && !pressed[0].button && !pressed[1].button) pinch = { gap: Math.max(0.02, gap()), size };
+}
+function release(i) { if (pinch) { pinch = null; panelDirty = true; } }
+function onUp(i) {
+  const p = pressed[i]; pressed[i] = null;
+  const wasPinch = !!pinch; release(i);
+  if (!p || wasPinch) return;
+  if (p.button) { if (hover[i] && hover[i].id === p.button.id) p.button.act(); return; }
+  if ((state === 'mic' || state === 'spk') && !(inputs[i] && inputs[i].hand === 'right' && inputs[i].isHand)) touch(p.still);
+}
+
+// Three frames when the headset draws slowly, 150 ms otherwise (found on ESpheraVision's tests).
+function stillWindow() {
+  const n = probeBuf.length;
+  return n < 4 ? 150 : Math.min(450, Math.max(150, 3 * (probeBuf[n - 1].t - probeBuf[n - 4].t) / 3));
+}
+
+function touch(s) {
+  if (!s) { message = 'Your right hand is out of view. Hold it where the headset can see it.'; tone(false); panelDirty = true; return; }
+  if (!s.still) { say('Not taken: the finger was moving', false); tone(false); return; }
+  if (state === 'mic') { points.mic = s.p; tone(true); say('Mic taken'); go('spk'); return; }
+  points.spk = s.p;
+  if (rebuild()) { tone(true); say('Loudspeaker taken'); go('view'); startReplay(); } else tone(false);
+}
+
+/* ------------------------------------------------------------ takes */
+
+const measured = () => take && take.kind === 'measured';
+
+// Work everything out again: after the points, a new take, or a change in the room scan.
+function rebuild() {
+  const mic = [points.mic[0], points.mic[1] - MIC_RADIUS, points.mic[2]];
+  madeUp = SIM || !scanned.length;
+  if (!scanned.length) { const r = madeUpRoom(mic, points.spk); surfaces = boxRoom(r.min, r.max); } else surfaces = scanned;
+  const t = takeIndex >= 0 ? takes[takeIndex].data : modelTake(points.spk, mic, surfaces);
+  const r = registerSpeaker({ micTop: points.mic, speaker: points.spk, direct: t.direct, micRadius: MIC_RADIUS });
+  if (!r.ok) { message = r.reason; panelDirty = true; return false; }
+  take = t; reg = r;
+  // Without a scan only the floor is real (the headset knows its height), so a measured take is only tied to that.
+  matches = traceArrivals(take, reg, !madeUp || !measured() ? surfaces : SIM ? [] : surfaces.filter((s) => s.label === 'floor'));
+  draw();
+  return true;
+}
+
+async function loadTakes() {
+  try {
+    const list = (await (await fetch('./takes/index.json', { cache: 'no-store' })).json()).takes.slice(0, 12);
+    const out = [];
+    for (const t of list) {
+      const data = await (await fetch(`./takes/${encodeURIComponent(t.file)}`, { cache: 'no-store' })).json();
+      if (data.format === 'savis-take' && data.version === 1) out.push({ file: t.file, name: t.name, data });
+    }
+    takes = out; takeIndex = out.length ? 0 : -1;
+    lastTakeFile = out.length ? `${out[0].file} ${out[0].data.made}` : '';
+  } catch (e) { takes = []; takeIndex = -1; }
+}
+
+// The laptop: what the loudspeaker is doing, and whether a recording has become a take.
+async function pollServer() {
+  try {
+    const r = await fetch('/state', { cache: 'no-store' });
+    const s = r.ok && (r.headers.get('Content-Type') || '').includes('json') ? await r.json() : null;
+    const was = server && server.recording;
+    server = s && s.savis ? s : null;
+    if (server && !settingsTouched && !was) settings = { ...server.sweep };
+    if (server && was && server.recording.phase !== was.phase && server.recording.phase === 'done') {
+      const before = lastTakeFile; await loadTakes();
+      if (lastTakeFile !== before && points.spk && rebuild()) { say('New recording'); go('view'); startReplay(); }
+    }
+  } catch (e) { server = null; }
+  if (state === 'sweep') panelDirty = true;
+  setTimeout(pollServer, 700);
+}
+
+async function post(body) {
+  try {
+    const r = await fetch('/sweep', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const s = await r.json();
+    if (r.ok) { server = s; message = ''; } else { message = `Not started: ${s.error}.`; tone(false); }
+  } catch (e) { message = 'The SAViS window on the laptop is not answering.'; tone(false); }
+  panelDirty = true;
+}
+
+/* ------------------------------------------------------------ drawing */
+
+function clear(g) {
+  for (const o of [...g.children]) {
+    g.remove(o);
+    o.traverse((n) => { if (n.geometry) n.geometry.dispose(); if (n.material) { if (n.material.map) n.material.map.dispose(); n.material.dispose(); } if (n.isInstancedMesh) n.dispose(); });
+  }
+}
+
+function label(text, color = '#ffffff') {
+  const c = document.createElement('canvas'), g = c.getContext('2d'), font = '600 44px system-ui, Arial, sans-serif';
+  g.font = font; c.width = Math.ceil(g.measureText(text).width) + 36; c.height = 68;
+  g.fillStyle = 'rgba(12,16,22,0.8)'; round(g, 0, 0, c.width, 68, 18); g.fill();
+  g.font = font; g.fillStyle = color; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, c.width / 2, 36);
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+  s.scale.set(c.width * 0.0011, 68 * 0.0011, 1); s.renderOrder = 8;
+  return s;
+}
+
+function rod(a, b, radius, color, opacity) {
+  const d = b.clone().sub(a), l = d.length();
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, l, 8, 1, true), new THREE.MeshBasicMaterial({ color, transparent: opacity < 1, opacity, depthWrite: opacity === 1 }));
+  m.position.copy(a).addScaledVector(d, 0.5);
+  m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.multiplyScalar(1 / Math.max(l, 1e-6)));
+  return m;
+}
+
+let bodyDirs = null, bodyIndex = null;
+function bodyGrid() {                                    // a ball of 5,120 triangles with shared corners
+  if (bodyDirs) return;
+  const p = new THREE.IcosahedronGeometry(1, 15).getAttribute('position'), seen = new Map();
+  bodyDirs = []; bodyIndex = [];
+  for (let i = 0; i < p.count; i++) {
+    const k = [p.getX(i), p.getY(i), p.getZ(i)].map((x) => Math.round(x * 1e4)).join();
+    if (!seen.has(k)) { seen.set(k, bodyDirs.length); bodyDirs.push([p.getX(i), p.getY(i), p.getZ(i)]); }
+    bodyIndex.push(seen.get(k));
+  }
+}
+
+function draw() {
+  clear(world);
+  const mic = V(reg.mic), spk = V(reg.speaker);
+  // the room, faintly, so a scan that is off can be seen to be off
+  for (const s of surfaces) {
+    const c = surfaceCorners(s).map(V);
+    world.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(c), new THREE.LineBasicMaterial({ color: madeUp ? 0xffd166 : 0x9fd8ff, transparent: true, opacity: madeUp ? 0.6 : 0.3 })));
+  }
+  const box = new THREE.Mesh(new THREE.SphereGeometry(0.03, 20, 14), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+  box.position.copy(spk); world.add(box);
+  const tag = label('loudspeaker'); tag.position.copy(spk).y += 0.1; world.add(tag);
+
+  // the hedgehog: unit size, in the mic's frame turned into the world. `hog` is scaled by the hands
+  hog = new THREE.Group(); hog.position.copy(mic); hog.scale.setScalar(size); world.add(hog);
+  const spikes = [...take.spikes].sort((a, b) => a[0] - b[0]).map((s) => ({ t: s[0], len: spikeLength(s[3], FLOOR_DB), dir: V(toWorld(reg, s[1], s[2])) })).filter((s) => s.len > 0.01);
+  const cone = new THREE.ConeGeometry(1, 1, 7, 1, true).translate(0, 0.5, 0);
+  const mesh = new THREE.InstancedMesh(cone, new THREE.MeshLambertMaterial({ side: THREE.DoubleSide }), Math.max(1, spikes.length));
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0), col = new THREE.Color(), zero = new THREE.Vector3();
+  const wide = take.spikes.length > 200 ? 0.012 : 0.022;
+  spikes.forEach((s, i) => {
+    q.setFromUnitVectors(up, s.dir);
+    m.compose(zero, q, new THREE.Vector3(wide * (0.5 + 0.5 * s.len), s.len, wide * (0.5 + 0.5 * s.len)));
+    mesh.setMatrixAt(i, m); mesh.setColorAt(i, col.setHex(band(s.t).color));
+  });
+  mesh.count = spikes.length; mesh.frustumCulled = false; hog.add(mesh);
+  hog.userData = { mesh, times: spikes.map((s) => s.t) };
+
+  bodyGrid();
+  const inMic = bodyDirs.map((d) => [d[0] * reg.f[0] + d[2] * reg.f[2], d[0] * reg.left[0] + d[2] * reg.left[2], d[1]]);
+  const shape = bodyShape(inMic, take.spikes, FLOOR_DB, take.spikes.length > 200 ? 6 : 9);
+  const pos = [], cols = [];
+  bodyDirs.forEach((d, i) => { const r = Math.max(0.03, shape.radius[i]); pos.push(d[0] * r, d[1] * r, d[2] * r); col.setHex(band(shape.delay[i]).color); cols.push(col.r, col.g, col.b); });
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+  g.setIndex(bodyIndex); g.computeVertexNormals();
+  const body = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: true, transparent: true, opacity: 0.9 }));
+  body.frustumCulled = false; hog.add(body); hog.userData.body = body;
+
+  // the paths: loudspeaker > surface > mic, only for arrivals that passed the gate
+  const paths = [{ stops: [spk, mic], t: 0, color: 0xffffff }];
+  world.add(rod(spk, mic, 0.0025, 0xffffff, 0.8));
+  for (const x of matches) {
+    const p = V(x.point), c = band(x.arrival.t).color, n = V(x.normal);
+    world.add(rod(spk, p, 0.002, c, 0.55), rod(p, mic, 0.003, c, 0.9));
+    const b = flatBasis(x.normal, reg.f), patch = new THREE.Mesh(new THREE.CircleGeometry(0.05 + 0.2 * spikeLength(x.arrival.db, FLOOR_DB), 40), new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: 0.45, depthWrite: false, side: THREE.DoubleSide }));
+    patch.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(V(b.x), V(b.y), V(b.z)));
+    patch.position.copy(p).addScaledVector(n, 0.004); world.add(patch);
+    const text = label(`${SURFACE_WORDS[x.label] || x.label}  ${x.arrival.t.toFixed(1)} ms  ${x.arrival.db.toFixed(0)} dB`, css(c));
+    text.position.copy(p).addScaledVector(n, 0.12); world.add(text);
+    paths.push({ stops: [spk, p, mic], t: x.arrival.t, color: c });
+  }
+  for (const p of paths) {
+    p.ball = new THREE.Mesh(new THREE.SphereGeometry(0.025, 16, 12), new THREE.MeshBasicMaterial({ color: p.color }));
+    p.ball.visible = false; world.add(p.ball);
+    p.lengths = p.stops.slice(1).map((s, i) => s.distanceTo(p.stops[i]));
+  }
+  world.userData.paths = paths;
+  showView();
+}
+
+function showView() {
+  if (!hog) return;
+  hog.userData.mesh.visible = viewMode !== 1 || !!replay;
+  hog.userData.body.visible = viewMode !== 0 && !replay;
+  hog.userData.body.material.opacity = viewMode === 2 ? 0.45 : 0.9;
+  hog.userData.body.material.depthWrite = viewMode !== 2;
+}
+
+/* slow motion: the sound leaves the loudspeaker, crosses the room, and each spike grows when it lands */
+function startReplay() {
+  if (!reg) return;
+  const last = Math.max(20, ...matches.map((x) => x.arrival.t), ...take.arrivals.filter((a) => a.db > -20).map((a) => a.t));
+  replay = { t0: performance.now(), direct: reg.dist / SPEED * 1000, end: reg.dist / SPEED * 1000 + Math.min(60, last) + 2 };
+  showView(); panelDirty = true;
+}
+function stepReplay(now) {
+  if (!replay) return;
+  const ms = (now - replay.t0) / SLOW, { mesh, times } = hog.userData, over = ms > replay.end;
+  let n = 0; while (n < times.length && times[n] + replay.direct <= ms) n++;
+  mesh.count = over ? times.length : n;
+  for (const p of world.userData.paths) {
+    // the ball keeps the measured time: it lands exactly when its spike appears
+    const whole = p.lengths.reduce((a, b) => a + b, 0), arrive = replay.direct + p.t;
+    let left = whole * ms / arrive, k = 0;
+    p.ball.visible = !over && left < whole;
+    if (!p.ball.visible) continue;
+    while (k < p.lengths.length - 1 && left > p.lengths[k]) left -= p.lengths[k++];
+    p.ball.position.lerpVectors(p.stops[k], p.stops[k + 1], left / p.lengths[k]);
+  }
+  if (over) { replay = null; showView(); panelDirty = true; }
+}
+
+/* ------------------------------------------------------------ the panel */
+
+function round(g, x, y, w, h, r) { g.beginPath(); g.roundRect(x, y, w, h, r); }
+function wrap(g, text, x, y, w, line) {
+  let row = '';
+  for (const word of text.split(' ')) { if (row && g.measureText(`${row} ${word}`).width > w) { g.fillText(row, x, y); y += line; row = word; } else row = row ? `${row} ${word}` : word; }
+  g.fillText(row, x, y); return y + line;
+}
+
+function drawPanel() {
+  const g = panelCanvas.getContext('2d'), W = 1024, H = 900, F = 'system-ui, Arial, sans-serif';
+  buttons = [];
+  g.clearRect(0, 0, W, H); g.fillStyle = 'rgba(12,16,22,0.88)'; round(g, 0, 0, W, H, 36); g.fill();
+  g.textBaseline = 'top'; g.textAlign = 'left';
+  const title = (t) => { g.fillStyle = '#fff'; g.font = `700 52px ${F}`; g.fillText(t, 40, 84, W - 80); };
+  const text = (t, y, color = '#dbe6ef', px = 36) => { g.fillStyle = color; g.font = `400 ${px}px ${F}`; return wrap(g, t, 40, y, W - 80, px * 1.3); };
+  const button = (id, words, x, y, w, h, act, on = true, main = false) => {
+    const hot = on && hover.some((b) => b && b.id === id);
+    g.fillStyle = !on ? '#1b222b' : hot ? '#ffd9b0' : main ? '#ff9a3c' : '#2b3542'; round(g, x, y, w, h, 22); g.fill();
+    g.fillStyle = !on ? '#5d6975' : hot || main ? '#2a1500' : '#fff'; g.font = `600 36px ${F}`; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText(words, x + w / 2, y + h / 2 + 2, w - 16); g.textAlign = 'left'; g.textBaseline = 'top';
+    if (on) buttons.push({ id, x, y, w, h, act });
+  };
+  g.fillStyle = '#ffb877'; g.font = `600 30px ${F}`; g.fillText('SAViS', 40, 30);
+  g.fillStyle = '#7f8c99'; g.textAlign = 'right'; g.fillText(`v${VERSION}`, W - 40, 30); g.textAlign = 'left';
+  if (flash) { g.fillStyle = flash.ok ? '#1f8f55' : '#a8324a'; round(g, 24, 14, W - 48, 58, 22); g.fill(); g.fillStyle = '#fff'; g.font = `700 36px ${F}`; g.textAlign = 'center'; g.fillText(flash.text, W / 2, 24); g.textAlign = 'left'; }
+  const confirm = usingHands() ? 'One quick pinch with your LEFT hand.' : 'Pull the LEFT trigger once.';
+  const tip = usingHands() ? 'RIGHT index finger' : 'front of the RIGHT controller';
+
+  if (state === 'scan') { title('Looking for the room scan'); text('Asking the headset for the walls, floor and ceiling.', 180); }
+  if (state === 'scanAsk') {
+    title('No scan of this room yet'); text('The scan says which wall, floor or ceiling a reflection comes off. It takes a minute or two.', 180);
+    button('scan', 'Scan the room', 40, 420, 460, 120, askCapture, true, true);
+    button('noscan', 'Carry on without', 524, 420, 460, 120, () => { say('No scan: made-up walls', false); go('mic'); });
+  }
+  if (state === 'mic' || state === 'spk') {
+    title(state === 'mic' ? 'Point 1 of 2: the mic' : 'Point 2 of 2: the loudspeaker');
+    let y = text(`1.  Put your ${tip} on ${state === 'mic' ? 'the top of the mic' : 'the front of the loudspeaker, at the tweeter'}.`, 180);
+    y = text('2.  Hold still until the dot turns green.', y + 16); y = text(`3.  ${confirm}`, y + 16);
+    text(scanned.length ? `Room: ${describeSurfaces(scanned)}.` : 'No room scan.', y + 40, '#9aa7b4', 30);
+  }
+  if (state === 'view') {
+    title(measured() ? 'Measured' : 'Modelled, not measured');
+    let y = text(measured() ? take.name : `Worked out from ${madeUp ? 'made-up walls (yellow)' : 'your room scan'}, to try the view.`, 156, measured() ? '#9fe0c0' : '#ffd166', 32);
+    y = text(`${matches.length} reflection${matches.length === 1 ? '' : 's'} tied to a surface.${measured() && madeUp ? (SIM ? ' This screen does not know the room.' : ' No scan, so only the floor could be checked.') : ''}`, y + 6, '#dbe6ef', 32);
+    if (measured()) {
+      const miss = Math.abs(reg.elevationMiss);
+      y = text(`Height check: direct sound ${miss.toFixed(0)}° from the loudspeaker.${miss > 15 ? ' Too much: take the points again.' : ''}`, y + 6, miss > 15 ? '#ffb3b3' : '#dbe6ef', 32);
+    }
+    let x = 40; g.font = `500 28px ${F}`;
+    for (const b of BANDS) { g.fillStyle = css(b.color); g.beginPath(); g.arc(x + 12, y + 32, 11, 0, 7); g.fill(); g.fillText(b.name, x + 32, y + 17); x += g.measureText(b.name).width + 56; }
+    y = text(`Size: pinch with both hands and pull apart. Now ${(size * 100).toFixed(0)} cm for 0 dB.`, y + 70, '#9aa7b4', 30);
+    const b0 = 520, w = 300, h = 100;
+    button('view', `Show: ${VIEWS[viewMode]}`, 40, b0, w, h, () => { viewMode = (viewMode + 1) % 3; showView(); });
+    button('replay', replay ? 'Playing...' : 'Slow motion', 362, b0, w, h, startReplay);
+    button('points', 'New points', 684, b0, w, h, newPoints);
+    button('take', takes.length ? 'Next take' : 'No takes yet', 40, b0 + 120, w, h, nextTake, takes.length > 0);
+    button('measure', 'Measure', 362, b0 + 120, 622, h, () => go('sweep'), true, true);
+    if (replay) text(`Slowed ${SLOW} times.`, b0 + 240, '#9aa7b4', 30);
+  }
+  if (state === 'sweep') {
+    title('Sweep'); const busy = server && ['asked', 'countdown', 'playing'].includes(server.play.phase);
+    ROWS.forEach((r, i) => {
+      const y = 158 + i * 66; g.fillStyle = '#dbe6ef'; g.font = `400 34px ${F}`; g.fillText(r.name, 40, y + 10);
+      g.textAlign = 'center'; g.fillStyle = '#fff'; g.font = `600 34px ${F}`; g.fillText(r.show(settings[r.key]), 660, y + 10, 330); g.textAlign = 'left';
+      for (const [d, x] of [[-1, 390], [1, 854]]) button(`${r.key}${d}`, d < 0 ? '\u2212' : '+', x, y, 130, 58, () => { settings = change(settings, r.key, d); settingsTouched = true; }, !busy);
+    });
+    const y = 158 + ROWS.length * 66 + 12, says = {
+      asked: 'Starting...', countdown: 'Sweep in 5 seconds. Reaper recording? Be still.', playing: `Playing, ${totalSeconds(settings)} s in all. Be still.`,
+      done: 'Played. Save the ambisonic recording in the recordings folder. The hedgehog then appears here.', stopped: 'Stopped.', failed: 'The laptop could not play it.' };
+    const rec = server && server.recording.phase !== 'waiting' ? { working: 'Working on ', done: '', failed: 'Not used: ' }[server.recording.phase] + server.recording.note : '';
+    const line = message || (!server ? 'No connection to SAViS on the laptop.' : rec || says[server.play.phase] || (!server.speaker ? 'On the laptop: open the loudspeaker page and press Ready to play.' : advice(settings) || 'Start recording in Reaper, then play.'));
+    text(line, y, message || !server || (server.recording.phase === 'failed') ? '#ffb3b3' : '#ffd9b0', 32);
+    button('back', 'Back', 40, 776, 300, 100, () => go('view'));
+    if (busy) button('stop', 'Stop', 362, 776, 622, 100, () => post({ action: 'stop' }), true, true);
+    else button('play', 'Play the sweep', 362, 776, 622, 100, () => post({ action: 'play', settings }), !!server, true);
+  }
+  if (message && state !== 'sweep') text(message, 790, '#ffb3b3', 32);
+  panelTex.needsUpdate = true;
+}
+
+function newPoints() { points = {}; reg = null; take = null; matches = []; replay = null; hog = null; clear(world); go('mic'); }
+function nextTake() { takeIndex = takeIndex + 1 >= takes.length ? -1 : takeIndex + 1; if (rebuild()) startReplay(); }
+
+const ray = new THREE.Raycaster(), TMP = new THREE.Vector3(), Q = new THREE.Quaternion();
+function buttonAt(origin, dir) {
+  ray.set(origin, dir);
+  const h = panel.visible ? ray.intersectObject(panel)[0] : null;
+  if (!h) return null;
+  const x = h.uv.x * 1024, y = (1 - h.uv.y) * 900;
+  return { at: h.distance, button: buttons.find((b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) || null };
+}
+function updateHover() {
+  for (let i = 0; i < 2; i++) {
+    let hit = null;
+    if (inputs[i] && controllers[i].visible && buttons.length && !pinch) hit = buttonAt(controllers[i].getWorldPosition(TMP).clone(), new THREE.Vector3(0, 0, -1).applyQuaternion(controllers[i].getWorldQuaternion(Q)));
+    beams[i].visible = !!hit; if (hit) beams[i].scale.z = hit.at;
+    const b = hit && hit.button;
+    if ((b && b.id) !== (hover[i] && hover[i].id)) panelDirty = true;
+    hover[i] = b;
+  }
+}
+
+// Straight ahead for the touch steps. Lower, and slower to follow, when it has buttons to point at.
+function placePanel(dt) {
+  const cam = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera;
+  const p = cam.getWorldPosition(new THREE.Vector3()), d = cam.getWorldDirection(new THREE.Vector3()), head = A(p);
+  const menu = state === 'view' || state === 'sweep' || state === 'scanAsk';
+  const t = panelTarget(head, A(d), { upDeg: menu ? -20 : 16, dist: 0.7, lastHeading: heading }); heading = t.heading;
+  if (!panelPlaced) { panel.position.set(...t.p); panelPlaced = true; }
+  const at = A(panel.position), off = angleSeen(head, at, t.p), dist = p.distanceTo(panel.position);
+  if (off > (menu ? 32 : 10) || Math.abs(dist - 0.7) > 0.25) panelMoving = true;
+  if (panelMoving && !hover[0] && !hover[1]) {
+    panel.position.set(...panelStep(head, at, t.p, 1 - Math.exp(-dt * 7)));
+    if (angleSeen(head, A(panel.position), t.p) < 1.5 && Math.abs(p.distanceTo(panel.position) - 0.7) < 0.02) panelMoving = false;
+  }
+  panel.lookAt(p);
+}
+
+/* ------------------------------------------------------------ the room */
+
+function readRoom(frame, now) {
+  if (!frame || !planesGiven || now - lastRead < 400) return;
+  lastRead = now;
+  const planes = frame.detectedPlanes, ref = renderer.xr.getReferenceSpace();
+  if (!planes) return;
+  const list = [];
+  for (const pl of planes) {
+    const pose = frame.getPose(pl.planeSpace, ref); if (!pose) continue;
+    const s = surfaceFromPlane(pose.transform.matrix, pl.polygon, pl.semanticLabel), name = usablePlane(s, 1.5);
+    if (name) { s.label = name; list.push(s); }
+  }
+  if (!scanChanged(scanned, list)) return;
+  scanned = list; panelDirty = true;
+  if (reg) rebuild();
+}
+function scanStep(now) {
+  if (state !== 'scan' && state !== 'scanAsk') return;
+  if (scanned.length) { say(`Room scan: ${describeSurfaces(scanned)}`); go('mic'); }
+  else if (state === 'scan' && now - scanT0 > (captureAsked ? 60000 : 3000)) {
+    if (planesGiven && canCapture && !captureAsked) go('scanAsk'); else { say('No room scan: made-up walls', false); go('mic'); }
+  }
+}
+function askCapture() {
+  captureAsked = true; scanT0 = performance.now(); go('scan');
+  renderer.xr.getSession().initiateRoomCapture().catch(() => { say('The headset did not scan', false); go('mic'); });
+}
+
+/* ------------------------------------------------------------ frames */
+
+function frame(time, xrFrame) {
+  try {
+    const now = performance.now(), dt = Math.min(0.1, (now - lastFrame) / 1000 || 0.016); lastFrame = now;
+    if (renderer.xr.isPresenting) {
+      readRoom(xrFrame, now); scanStep(now);
+      const touching = state === 'mic' || state === 'spk', p = touching ? probePoint() : null;
+      probeDot.visible = !!p;
+      if (p) {
+        probeDot.position.copy(p); probeBuf.push({ t: now, p: A(p) });
+        while (now - probeBuf[0].t > 1300) probeBuf.shift();
+        const s = stablePoint(probeBuf, now, { skip: 0, maxAge: 300, window: stillWindow() });
+        probeDot.material.color.setHex(s && s.still ? 0x35d07f : 0x4aa8ff);
+      } else probeBuf.length = 0;
+      updateHover(); placePanel(dt);
+      if (pinch) {
+        const next = resized(pinch.size, pinch.gap, gap());
+        size += (next - size) * (1 - Math.exp(-dt * 18));                  // takes the shake out of the hands
+        panelDirty = true;
+      }
+    }
+    if (hog) hog.scale.setScalar(size);
+    stepReplay(now);
+    if (flash && now > flash.until) { flash = null; panelDirty = true; }
+    if (panelDirty) { panelDirty = false; drawPanel(); }
+    renderer.render(scene, camera);
+  } catch (e) { fail(e); }
+}
+
+async function start() {
+  try {
+    init();
+    if (BEEP && !audio) audio = new AudioContext();
+    await loadTakes();
+    const session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking', 'plane-detection'] });
+    renderer.xr.setReferenceSpaceType('local-floor');
+    await renderer.xr.setSession(session);
+    planesGiven = session.enabledFeatures ? Array.from(session.enabledFeatures).includes('plane-detection') : true;
+    canCapture = typeof session.initiateRoomCapture === 'function';
+    captureAsked = false; scanned = []; panelPlaced = false; scanT0 = performance.now(); newPoints(); go('scan');
+    // The headset found itself again somewhere else: the points no longer mean anything.
+    renderer.xr.getReferenceSpace().addEventListener('reset', () => { newPoints(); message = 'The headset lost its place. Take the two points again.'; });
+    session.addEventListener('end', () => { renderer.setAnimationLoop(null); state = 'idle'; pressed.fill(null); pinch = null; status('See-through ended. Press Start to go again.'); });
+    renderer.setAnimationLoop(frame);
+    status('Running in the headset.');
+  } catch (e) { fail(e); }
+}
+
+/* this screen, no headset: a made-up room, mouse in place of hands */
+async function preview() {
+  document.body.classList.add('sim'); init(); await loadTakes();
+  scene.background = new THREE.Color(0x1c2128);
+  scanned = boxRoom([-2.5, 0, -2], [2.5, 2.6, 2]);
+  points = { mic: [0.7, 1.25, 0.6], spk: [-1.3, 1.2, -1.2] };
+  camera.add(panel); scene.add(camera); panel.position.set(0.56, -0.12, -1.05); panel.rotation.y = -0.25;
+  let az = 0.5, el = 0.32, drag = null; const dom = renderer.domElement;
+  const aim = () => { camera.position.set(0.3 + 4.4 * Math.sin(az) * Math.cos(el), 1.1 + 4.4 * Math.sin(el), 4.4 * Math.cos(az) * Math.cos(el)); camera.lookAt(0.4, 1.0, 0); camera.updateMatrixWorld(true); };
+  const at = (e) => { ray.setFromCamera(new THREE.Vector2(e.clientX / window.innerWidth * 2 - 1, 1 - e.clientY / window.innerHeight * 2), camera); const h = buttonAt(ray.ray.origin.clone(), ray.ray.direction.clone()); return h && h.button; };
+  dom.addEventListener('pointerdown', (e) => { drag = { x: e.clientX, y: e.clientY, button: at(e) }; });
+  window.addEventListener('pointermove', (e) => {
+    if (drag && !drag.button) { az -= (e.clientX - drag.x) * 0.005; el = Math.max(-0.2, Math.min(1.4, el + (e.clientY - drag.y) * 0.005)); drag.x = e.clientX; drag.y = e.clientY; aim(); return; }
+    const b = at(e); if ((b && b.id) !== (hover[0] && hover[0].id)) { hover[0] = b; panelDirty = true; }
+  });
+  window.addEventListener('pointerup', (e) => { if (drag && drag.button) { drag.button.act(); panelDirty = true; } drag = null; });
+  dom.addEventListener('wheel', (e) => { size = resized(size, 1, Math.exp(-e.deltaY * 0.001)); panelDirty = true; }, { passive: true });
+  aim(); rebuild(); go('view'); startReplay(); renderer.setAnimationLoop(frame);
+}
+
+/* for the tests */
+window.__savis = {
+  get state() { return state; }, get size() { return size; }, get matches() { return matches; }, get take() { return take; }, get reg() { return reg; },
+  get message() { return message; }, get settings() { return settings; }, get server() { return server; }, get scanned() { return scanned.length; }, get viewMode() { return viewMode; },
+  get replaying() { return !!replay; }, get points() { return points; }, get flash() { return flash && flash.text; },
+  // where a button is in the world, so a test can point a hand at it
+  button(id) { const b = buttons.find((x) => x.id === id); if (!b) return null; panel.updateMatrixWorld(true); return A(panel.localToWorld(new THREE.Vector3(((b.x + b.w / 2) / 1024 - 0.5) * 0.46, (0.5 - (b.y + b.h / 2) / 900) * 0.46 * 900 / 1024, 0))); },
+};
+
+(async function boot() {
+  $('version').textContent = `Page ${VERSION}.`;
+  pollServer();
+  if (SIM) { await preview(); return; }
+  if (navigator.xr && await navigator.xr.isSessionSupported('immersive-ar').catch(() => false)) {
+    $('start').disabled = false; $('start').onclick = start; status('Ready.');
+  } else status('This browser has no see-through mode. Open this page in the Meta Quest browser, over https.', true);
+}());

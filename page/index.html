@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SAViS: one loudspeaker</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font: 18px/1.5 system-ui, "Segoe UI", Arial, sans-serif; background: #12161c; color: #e8eef4; }
+  main { max-width: 720px; margin: 0 auto; padding: 28px 22px 60px; }
+  h1 { font-size: 28px; margin: 0; } h2 { font-size: 20px; margin: 28px 0 8px; color: #ffb877; }
+  .sub, .note { color: #9aa7b4; }
+  li { margin: 6px 0; } a { color: #9fd8ff; }
+  button { font: inherit; font-weight: 700; font-size: 22px; padding: 16px 28px; border-radius: 12px; border: 0; background: #ff9a3c; color: #2a1500; cursor: pointer; }
+  button:disabled { background: #46505c; color: #9aa7b4; cursor: not-allowed; }
+  #status { margin: 12px 0; min-height: 1.5em; color: #9fe0c0; } #status.err { color: #ffb3b3; }
+  #view { position: fixed; inset: 0; width: 100vw; height: 100vh; }
+  body.sim main { display: none; }
+  #simhelp { display: none; position: fixed; left: 16px; bottom: 12px; z-index: 2; font-size: 14px; color: #9aa7b4; }
+  body.sim #simhelp { display: block; }
+</style>
+</head>
+<body>
+<main>
+  <h1>SAViS</h1>
+  <p class="sub">One loudspeaker: where its sound arrives from, drawn on the real room. <span id="version"></span></p>
+  <p><button id="start" disabled>Start see-through</button></p>
+  <div id="status">Checking this browser...</div>
+  <p><a href="?sim">See it on this screen</a>, with a made-up room.</p>
+
+  <h2>In the headset</h2>
+  <ol>
+    <li><b>Allow the room scan</b> when the headset asks. The walls, floor and ceiling come from it.</li>
+    <li><b>Two points.</b> Right index finger on the top of the mic, keep it there, one quick pinch with the left hand. Then the same on the front of the loudspeaker.</li>
+    <li><b>The hedgehog appears at the mic.</b> With no recording yet it is worked out from your room scan, and says so.</li>
+    <li><b>Bigger or smaller:</b> pinch with both hands and pull them apart, or bring them together.</li>
+    <li><b>Buttons:</b> point a hand at one and pinch.</li>
+    <li><b>Measure</b> sets the sweep and plays it from the laptop.</li>
+  </ol>
+  <p class="note">Controllers work too: front of the right controller on the point, left trigger to confirm. To take the points again, press New points on the panel.</p>
+  <p class="note">Uses three.js (MIT). GPL v3. Levels are relative to the direct sound, not calibrated.</p>
+</main>
+<div id="simhelp">Drag to look round. Wheel: hedgehog bigger or smaller. Click the buttons.</div>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

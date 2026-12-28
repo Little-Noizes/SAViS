@@ -1,0 +1,9 @@
+node_modules/
+__pycache__/
+.venv/
+# recordings and takes can show a client's room: they stay off GitHub
+*.wav
+page/takes/*
+!page/takes/index.json
+tests/out/
+recordings/

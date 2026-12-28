@@ -1,0 +1,9 @@
+{
+  "name": "savis",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "license": "GPL-3.0-or-later",
+  "scripts": { "test": "node --test tests/hedgehog.test.mjs tests/sweep.test.mjs" },
+  "devDependencies": { "iwer": "2.10.0" }
+}

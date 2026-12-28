@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<title>SAViS loudspeaker</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font: 20px/1.5 system-ui, "Segoe UI", Arial, sans-serif; background: #12161c; color: #e8eef4; display: grid; place-items: center; min-height: 100vh; }
+  main { max-width: 620px; padding: 24px; }
+  button { font: inherit; font-weight: 700; font-size: 22px; padding: 14px 26px; border-radius: 12px; border: 0; background: #ff9a3c; color: #2a1500; cursor: pointer; }
+  button.stop { background: #a8324a; color: #fff; }
+  #now { font-size: 30px; font-weight: 700; margin: 18px 0; }
+  .note { color: #9aa7b4; font-size: 16px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>SAViS loudspeaker</h1>
+  <p>This page plays the sweep through this computer's sound output. Leave it open.</p>
+  <p id="arm"><button id="ready">Ready to play</button></p>
+  <div id="now">Press the button once, so the browser allows sound.</div>
+  <p><button id="stop" class="stop" hidden>Stop</button></p>
+  <p>Headset address: <b id="address"></b></p>
+  <p class="note">Windows chooses the output: Settings, System, Sound. Start with the volume low.</p>
+</main>
+<script type="module">
+const $ = (id) => document.getElementById(id);
+let ctx = null, node = null, lastId = null, busy = false;
+const say = (t) => { $('now').textContent = t; };
+const tell = (id, phase, note = '') => fetch('/speaker', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, phase, note }) });
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+function stop() { if (node) { try { node.stop(); } catch (e) { /* already over */ } } }
+
+async function play(p) {
+  busy = true; $('stop').hidden = false;
+  let stopped = false;
+  $('stop').onclick = () => { stopped = true; stop(); };
+  const cancelled = async () => stopped || (await (await fetch('/state')).json()).play.phase === 'stopped';
+  try {
+    const buf = await ctx.decodeAudioData(await (await fetch(`/sweep.wav?id=${p.id}`)).arrayBuffer());
+    await tell(p.id, 'countdown');
+    for (let s = 5; s > 0; s--) { say(`Sweep in ${s}`); await wait(1000); if (await cancelled()) { await tell(p.id, 'stopped'); say('Stopped.'); return; } }
+    node = ctx.createBufferSource(); node.buffer = buf; node.connect(ctx.destination);
+    const over = new Promise((r) => { node.onended = r; });
+    await ctx.resume();
+    node.start(); say('Playing the sweep'); await tell(p.id, 'playing');
+    const watch = setInterval(async () => { if (await cancelled()) stop(); }, 500);
+    await over; clearInterval(watch);
+    const cut = await cancelled();
+    await tell(p.id, cut ? 'stopped' : 'done'); say(cut ? 'Stopped.' : 'Done. Waiting for the next one.');
+  } catch (e) { say(`Could not play: ${e.message}`); await tell(p.id, 'failed', e.message); }
+  finally { node = null; busy = false; $('stop').hidden = true; }
+}
+
+async function poll() {
+  try {
+    const s = await (await fetch('/state' + (ctx ? '?speaker=1' : ''))).json();
+    $('address').textContent = s.address;
+    if (lastId === null) lastId = s.play.id;            // do not play something asked for before this page was open
+    if (ctx && !busy && s.play.id !== lastId) { lastId = s.play.id; play(s.play); }
+  } catch (e) { say('The SAViS window on this computer has stopped.'); }
+  setTimeout(poll, 400);
+}
+$('ready').onclick = async () => { ctx = new AudioContext(); await ctx.resume(); $('arm').hidden = true; say('Ready. Choose Measure in the headset.'); };
+poll();
+</script>
+</body>
+</html>
