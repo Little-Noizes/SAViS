@@ -4,8 +4,8 @@ Shows sound on the real room. A microphone on a stand hears where a loudspeaker'
 how strong and how late. A see-through headset draws that at the mic as a hedgehog, with a line to
 the wall, floor or ceiling that sent each reflection.
 
-Version 0.1.0: **one loudspeaker**. Tested in a Quest 3 emulator with a simulated recording. Not yet
-tried on a real headset, or with a real recording in the room it was made in.
+Version 0.2.0: **a left and a right loudspeaker**, measured one at a time and both at once. Tested in
+a Quest 3 emulator with simulated recordings. Not yet checked against a real recording in the room it was made in.
 
 ## Try it
 
@@ -16,19 +16,23 @@ Needs Python 3 on the laptop, and the laptop and Quest 3 on the same Wi-Fi.
 2. The loudspeaker page opens on the laptop. Press **Ready to play**.
 3. In the Quest browser type the address in the SAViS window, for example `192.168.1.23:8080`.
    Accept the certificate warning (Advanced, Proceed). Press **Start see-through** and allow the room scan.
-4. Right index finger on the top of the mic, quick pinch with the left hand. The same on the front
-   of the loudspeaker.
+4. Choose **Left and right** or **One loudspeaker**. Then touch the points one at a time: right
+   index finger on the top of the mic, quick pinch with the left hand. The same on the front of the
+   left loudspeaker, then the right. Left is left as seen from the mic.
 
-The hedgehog appears. Until there is a recording it is worked out from the room scan (mirror images,
-the same assumed absorption of 0.2 everywhere), and the panel says **Modelled, not measured**.
+There are **no spikes until something is measured**. **Estimate** draws a guess from the room scan
+(mirror images, the same assumed absorption of 0.2 everywhere). No sound is involved, so it is
+grey and says **Estimate, NOT measured**.
 
 | To | Do |
 |---|---|
 | Make it bigger or smaller | Pinch with both hands and pull apart, or bring together |
 | Press a button | Point a hand at it and pinch |
+| See one loudspeaker, or both | Left, Right, Both |
 | Watch the sound cross the room | Slow motion |
 | See spikes, a solid body, or both | Show |
 | Choose the sweep and play it | Measure |
+| Show an earlier recording | Saved. Only right if the mic and loudspeakers have not moved |
 
 To look without a headset, open the page with `?sim`.
 
@@ -36,24 +40,38 @@ To look without a headset, open the page with `?sim`.
 
 1. **Measure** in the headset: start and end frequency, duration, level, fade-out, silence after and
    sample rate, as in [ESGE](https://github.com/Little-Noizes/esge_sweep).
-2. Start recording the ZM-1 on the laptop, then **Play the sweep**. The laptop plays it five
-   seconds later through its own sound output. Start with the volume low.
-3. Save the recording as an ambisonic WAV (ACN, SN3D, first order or higher) in `recordings`.
-   SAViS removes the last sweep it played (a recording of any other sweep gives nonsense) and the hedgehog changes to the measured one.
+2. Choose what plays: **Left**, **Right**, **Both**, or **Left, right, both**, which plays the three
+   one after another. Left and right are the two channels of the laptop's sound output, so keep its
+   balance in the middle and mono off, and let the sweep go only through the loudspeakers, not back
+   through a Reaper track that mixes the two.
+3. Start recording the ZM-1, then **Play the sweep**. The laptop plays it five seconds later. Start
+   with the volume low. For all three, keep one recording running until the end.
+4. Turn the recording into an ambisonic WAV and save it in `recordings`: third order (16 channels),
+   ACN, SN3D. Not the 19 raw mic channels, and not binaural. Render the whole recording: do not cut it up.
 
-A finished impulse response also works: put `_IR` in its name. Or run `python tools/make_take.py file_IR.wav`.
+SAViS takes out the last sweep it played, splits the recording into left, right and both, and the
+hedgehog appears. A recording that clearly holds another sweep is refused.
+If you play left and right separately, put `left` or `right` in the file name, or save each
+recording before playing the next sweep.
+
+A finished impulse response also works: put `_IR` in its name, and `left` or `right`. Or run `python tools/make_take.py file_IR.wav`.
 
 ## What it draws, and what it does not claim
 
 - The mic can face any way. Its heading is set so that the direct sound points at the loudspeaker
   you touched. So the direct sound cannot be used to check the heading. Its height can: the panel
-  shows how far off it is.
+  shows how far off it is. With left and right both measured there are two answers for the heading.
+  The panel shows how well they agree, and says if the two look swapped or came from the same place.
+- **Both** has no single source, so nothing is tied to a surface. It uses the heading from left and
+  right. Alone, it is turned as if the first sound came from halfway between them, which is a guess.
+- Each recording's levels and times are relative to its own first sound. So the sizes of left and
+  right cannot be compared with each other yet, nor can their arrival times.
 - An arrival gets a line and a patch only if the surface should send a reflection within 10 degrees
   and 0.5 ms of it. Otherwise it stays a spike. Both limits are proposals.
 - Two reflections that arrive within about 1 ms of each other merge into one direction.
 - Levels are relative to the direct sound, not calibrated. The band is 200 Hz to 4 kHz.
 - Furniture is ignored.
-- If the headset loses its place, it asks for the two points again.
+- If the headset loses its place, it asks for the points again and keeps the recordings.
 
 ## Files
 

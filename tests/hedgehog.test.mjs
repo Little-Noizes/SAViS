@@ -1,8 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { boxRoom } from '../page/room.js';
-import { registerSpeaker, toWorld, toMic, modelTake, traceArrivals, predictFirst, resized, bodyShape, angleBetween, madeUpRoom, SPEED, SIZE_MAX } from '../page/hedgehog.js';
+import { micFrame, solveFacing, heightMiss, inOrder, toWorld, toMic, modelTake, traceArrivals, predictFirst, resized, bodyShape, angleBetween, madeUpRoom, SPEED, SIZE_MAX } from '../page/hedgehog.js';
 
+// one loudspeaker: the frame the page would build
+const registerSpeaker = ({ micTop, speaker, direct }) => {
+  const mic = [micTop[0], micTop[1] - 0.05, micTop[2]];
+  return { ...micFrame(mic, solveFacing(mic, { left: speaker }, { left: direct.az }).facing), speaker, elevationMiss: heightMiss(mic, speaker, direct.el) };
+};
 const room = boxRoom([0, 0, 0], [5, 2.6, 4]);
 const speaker = [1, 1.3, 0.6], mic = [2.8, 1.2, 2.9];
 
@@ -52,4 +57,23 @@ test('body is longest towards the loudest spike', () => {
 test('the made-up room holds both mic and loudspeaker', () => {
   const r = madeUpRoom([0, 1, 0], [6, 1, 1]);
   for (const p of [[0, 1, 0], [6, 1, 1]]) for (let i = 0; i < 3; i++) assert.ok(p[i] > r.min[i] && p[i] < r.max[i]);
+});
+
+test('left and right give the same facing, and a swap is noticed', () => {
+  const m = [0, 1, 0], at = { left: [-1, 1, -2], right: [1, 1, -2] }, a = Math.atan2(1, 2) * 180 / Math.PI;
+  const good = solveFacing(m, at, { left: a + 40, right: -a + 40 });
+  assert.ok(Math.abs(good.facing + 40) < 1e-9 && good.apart < 1e-9 && !good.swapped);
+  const bad = solveFacing(m, at, { left: -a + 40, right: a + 40 });
+  assert.ok(bad.apart > 50 && bad.swapped);
+  const near = solveFacing(m, at, { left: a + 178, right: -a - 178 });          // across the join at 180
+  assert.ok(Math.abs(near.apart - 4) < 1e-9 && Math.abs(Math.abs(near.facing) - 180) < 1e-9);
+});
+test('both at once, alone: taken to come from the middle, and says so', () => {
+  const r = solveFacing([0, 1, 0], { left: [-1, 1, -2], right: [1, 1, -2] }, {}, 25);
+  assert.ok(Math.abs(r.facing + 25) < 1e-9 && r.from === 'middle');
+  assert.equal(solveFacing([0, 1, 0], { left: [-1, 1, -2] }, {}, 25), null);
+});
+test('left and right as seen from the mic', () => {
+  assert.ok(inOrder([0, 1, 0], [-1, 1, -2], [1, 1, -2]) && !inOrder([0, 1, 0], [1, 1, -2], [-1, 1, -2]));
+  assert.ok(inOrder([0, 1, 0], [1, 1, 2], [-1, 1, 2]));                          // facing the other way
 });

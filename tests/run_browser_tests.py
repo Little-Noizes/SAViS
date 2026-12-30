@@ -10,6 +10,7 @@ of the sweep in that same room.
 It proves the logic. It does not prove how the hands track or the picture lines up on a real headset.
 """
 import argparse
+import io
 import http.client as http_client
 import math
 import os
@@ -27,9 +28,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path[:0] = [os.path.join(ROOT, "server"), os.path.join(ROOT, "tools")]
 import savis_server  # noqa: E402
-from farina import add_tail_silence, exponential_sweep  # noqa: E402
 
-MIC_TOP, SPK = [1.0, 1.15, 0.0], [-0.9, 1.2, 0.0]              # world: x right, y up, z towards the viewer
+MIC_TOP, SPK, RIGHT = [1.0, 1.15, 0.0], [-0.9, 1.2, 0.0], [-0.6, 1.2, -0.5]   # x right, y up, z towards the viewer
+# SPK is the left loudspeaker. RIGHT's own reflections are not checked: some come too close together to part.
 LO, HI = np.array([-2.7, 0.0, -0.8]), np.array([2.3, 2.6, 3.2])
 FS, TURN = 48000, 73.0                                          # the mic's red dot is turned this far off the loudspeaker
 bad = 0
@@ -41,16 +42,16 @@ def ok(cond, what, detail=""):
     print(f"  {'PASS' if cond else 'FAIL'}  {what}  {detail}", flush=True)
 
 
-def recording(s):
-    """What the ambisonic file would hold: the sweep, direct and off six surfaces, as heard at the mic."""
-    mic, spk = np.array(MIC_TOP) - [0, 0.05, 0], np.array(SPK)
+def response(spk):
+    """From one loudspeaker to the mic: direct and off six surfaces. ACN, SN3D, first order."""
+    mic, spk = np.array(MIC_TOP) - [0, 0.05, 0], np.array(spk)
     images = [(spk, 1.0)]
     for k in range(3):
         for wall in (LO[k], HI[k]):
             im = spk.copy()
             im[k] = 2 * wall - im[k]
             images.append((im, 0.8))
-    d = spk - mic
+    d = np.array(SPK) - mic                                     # the mic is turned by TURN from the LEFT loudspeaker
     f = np.array([d[0], 0, d[2]]) / math.hypot(d[0], d[2])
     a = -math.radians(TURN)                                     # the direct sound is at azimuth +TURN
     f = np.array([f[0] * math.cos(a) + f[2] * math.sin(a), 0, -f[0] * math.sin(a) + f[2] * math.cos(a)])
@@ -61,9 +62,17 @@ def recording(s):
         r = np.linalg.norm(v)
         u = v / r
         ir += np.fft.irfft(g / r * np.exp(-2j * np.pi * freq * (r / 343 + 0.05)), FS)[:, None] * [1, u @ left, u[1], u @ f]
-    x = add_tail_silence(exponential_sweep(s["f1"], s["f2"], s["duration"], FS, s["amplitude"], s["fadeOutMs"]), FS, s["tailS"])
-    y = np.column_stack([fftconvolve(x, c) for c in ir.T])
+    return ir
+
+
+def recording(s, wav):
+    """What the ambisonic file would hold: the two channels SAViS really plays, each through its own loudspeaker."""
+    x, fs = sf.read(io.BytesIO(wav), always_2d=True)
+    assert fs == FS and x.shape[1] == 2
+    y = sum(np.column_stack([fftconvolve(x[:, k], c) for c in response(p).T]) for k, p in enumerate((SPK, RIGHT)))
+    y = np.vstack([np.zeros((FS, 4)), y])                       # Reaper was started a second early
     return 0.3 * y + 0.0005 * np.random.default_rng(3).standard_normal(y.shape)
+
 
 
 ROOM_JS = """() => {
@@ -103,6 +112,13 @@ def main():
         c = http_client.HTTPConnection("127.0.0.1", pl.server_address[1], timeout=5)
         c.request("POST", "/sweep", "{}", {"Content-Type": "application/json", "Origin": "http://elsewhere.example"})
         ok(c.getresponse().status == 403, "another web site cannot start a sweep")
+
+    s0 = dict(savis_server.DEFAULTS, duration=1, tailS=1)
+    for out, heard in (("left", [1, 0]), ("right", [0, 1]), ("both", [1, 1])):
+        x, _ = sf.read(io.BytesIO(savis_server.sweep_wav(s0, [out])))
+        ok([int(np.abs(x[:, k]).max() > 0.4) for k in (0, 1)] == heard and x[np.abs(x) > 0].size > 0, f"{out}: sweep only in the right channels")
+    three = savis_server.side_in_name
+    ok((three("Room L 01"), three("take_right"), three("left right"), three("Hall")) == ("left", "right", None, None), "file names that say which loudspeaker")
 
     with sync_playwright() as p:
         kw = {"executable_path": os.environ["CHROME"]} if os.environ.get("CHROME") else {}
@@ -153,6 +169,8 @@ def main():
             pinch(hand)
 
         print("Points")
+        until("__savis.state === 'how'")
+        press("two")
         until("__savis.state === 'mic'")
         ok(ev("__savis.scanned") == 6, "room scan used, table left out", f"{ev('__savis.scanned')} surfaces")
         ev("window.w = setInterval(() => xrDevice.hands.right.position.set(0.5 + 0.3 * Math.random(), 1, 0), 20)")
@@ -160,12 +178,20 @@ def main():
         ok(ev("__savis.state") == "mic", "a moving finger is refused", str(ev("__savis.flash")))
         ev("clearInterval(w)")
         finger_to(MIC_TOP); pinch("left")
-        ok(ev("__savis.state") == "spk", "mic taken")
+        ok(ev("__savis.state") == "left", "mic taken")
         finger_to(SPK); pinch("left")
-        ok(ev("__savis.state") == "view", "loudspeaker taken, hedgehog shown", str(ev("__savis.message")))
-        got = ev("[__savis.points.mic, __savis.points.spk]")
-        miss = max(np.linalg.norm(np.subtract(got[0], MIC_TOP)), np.linalg.norm(np.subtract(got[1], SPK)))
-        ok(miss < 0.005, "both points where the finger was", f"{miss * 1000:.1f} mm")
+        ok(ev("__savis.state") == "right", "left loudspeaker taken")
+        pinch("left")
+        ok(ev("__savis.state") == "right", "the same loudspeaker twice is refused", str(ev("__savis.flash")))
+        finger_to(RIGHT); pinch("left")
+        ok(ev("__savis.state") == "view", "right loudspeaker taken", str(ev("__savis.message")))
+        got = ev("[__savis.points.mic, __savis.points.left, __savis.points.right]")
+        miss = max(np.linalg.norm(np.subtract(a, b)) for a, b in zip(got, (MIC_TOP, SPK, RIGHT)))
+        ok(miss < 0.005, "all points where the finger was", f"{miss * 1000:.1f} mm")
+        ok(ev("__savis.take") is None and ev("__savis.reg") is None, "nothing measured, so no spikes")
+        ev("xrDevice.hands.left.position.set(-3,0,3); xrDevice.hands.right.position.set(-3,0,3)"); pg.wait_for_timeout(400)
+        pg.screenshot(path=os.path.join(shots, "0-nothing-measured.png"))
+        press("estimate")
         ok(ev("__savis.take.kind") == "modelled" and len(ev("__savis.matches")) == 6, "modelled take, six surfaces")
         pg.wait_for_timeout(900)
         pg.screenshot(path=os.path.join(shots, "1-slow-motion.png"))
@@ -218,22 +244,41 @@ def main():
         press("play")
         until("__savis.server && __savis.server.play.phase === 'playing'", 15000)
         t0 = time.time()
-        until("__savis.server.play.phase === 'done'", 15000)
-        ok(2.5 < time.time() - t0 < 6.5, "laptop played it for as long as it should", f"{time.time() - t0:.1f} s (3 s and 1 s of silence)")
+        steps = []
+        while time.time() - t0 < 20 and ev("__savis.server.play.phase") != "done":
+            st = ev("__savis.server.play.step")
+            if st and (not steps or steps[-1] != st):
+                steps.append(st)
+            pg.wait_for_timeout(200)
+        played = app.wav
+        ok(10.5 < time.time() - t0 < 15, "left, right, both played one after another", f"{time.time() - t0:.1f} s of 12")
+        ok(steps == ["left", "right", "both"], "the headset can say which is playing", str(steps))
         ok(app.sweep == s, "with the settings chosen in the headset")
+        pg.wait_for_timeout(700); pg.screenshot(path=os.path.join(shots, "2-sweep.png"))
+        press("out-left"); ok(ev("__savis.out") == "left", "left alone can be chosen")
         press("play"); until("['asked','countdown'].includes(__savis.server.play.phase)", 5000)
         press("stop"); until("__savis.server.play.phase === 'stopped'", 5000)
         sp.wait_for_timeout(2500)
         ok(app.play["phase"] == "stopped", "Stop works from the headset")
 
+        ok(app.play["out"] == "left" and app.runs[-1]["out"] == "all", "and is what the laptop was asked for. Stopped, it does not count as played")
+
         print("Recording")
-        sf.write(os.path.join(rec, "simulated_(ACN-SN3D-1).wav"), recording(s), FS, subtype="PCM_24")
+        sf.write(os.path.join(rec, "simulated_(ACN-SN3D-1).wav"), recording(s, played), FS, subtype="PCM_24")
         until("__savis.take && __savis.take.kind === 'measured'", 30000)
         m = ev("__savis.matches")
         az = ev("__savis.take.direct.az")
         ok(abs(az - TURN) < 3, "direct sound found, with the mic turned away from the loudspeaker", f"{az:.1f} of {TURN:.0f} degrees")
         ok(sorted(x["label"] for x in m) == ["ceiling", "floor"] + ["wall"] * 4, "every surface gets its own reflection",
            ", ".join(f"{x['label']} {x['missDeg']:.1f} deg {x['missMs']:+.2f} ms" for x in m))
+        ok(ev("__savis.side") == "left" and ev("__savis.reg.solved.apart") < 3, "left first; left and right agree on where the mic faces", f"{ev('__savis.reg.solved.apart'):.1f} deg apart")
+        press("right")
+        ok(ev("__savis.side") == "right" and ev("__savis.take.speaker") == "right" and np.allclose(ev("__savis.reg.speaker"), RIGHT, atol=0.01), "right recording goes with the right loudspeaker")
+        until("!__savis.replaying", 20000); pg.screenshot(path=os.path.join(shots, "4-right.png"))
+        press("both")
+        ok(ev("__savis.take.speaker") == "both" and ev("__savis.matches.length") == 0, "both: shown, with nothing tied to a surface")
+        until("!__savis.replaying", 20000); pg.screenshot(path=os.path.join(shots, "5-both.png"))
+        press("left")
         until("!__savis.replaying", 20000)
         ev("xrDevice.hands.left.position.set(-3,0,3); xrDevice.hands.right.position.set(-3,0,3)"); pg.wait_for_timeout(500)
         pg.screenshot(path=os.path.join(shots, "3-measured.png"))
@@ -241,12 +286,23 @@ def main():
         until("__savis.server.recording.phase === 'failed'", 10000)
         ok("2 channel" in app.recording["note"], "a file that is not ambisonic is refused with the reason", app.recording["note"])
 
+        press("points"); until("__savis.state === 'how'"); press("two")
+        for at in (MIC_TOP, SPK, RIGHT):
+            finger_to(at); pinch("left")
+        ok(ev("__savis.state") == "view" and ev("__savis.take") is None, "new points: an old recording does not show by itself")
+        press("take")
+        ok(ev("__savis.take.kind") == "measured", "Saved brings it back")
+        press("points"); until("__savis.state === 'how'"); press("one")
+        for at in (MIC_TOP, SPK):
+            finger_to(at); pinch("left")
+        ok(ev("__savis.state") == "view" and ev("__savis.take") is None, "one loudspeaker: two points")
+
         print("This screen")
         d = b.new_context(ignore_https_errors=True, viewport={"width": 1280, "height": 760}, device_scale_factor=2).new_page()
         d.on("pageerror", lambda e: errors.append("preview: " + str(e)))
         shutil.rmtree(os.path.join(page_dir, "takes")); os.makedirs(os.path.join(page_dir, "takes"))
         d.goto(https + "/?sim"); d.wait_for_function("__savis.state === 'view' && !__savis.replaying", timeout=30000)
-        d.wait_for_timeout(400); d.screenshot(path=os.path.join(shots, "4-preview.png"))
+        d.wait_for_timeout(400); d.screenshot(path=os.path.join(shots, "6-preview.png"))
         a = d.evaluate("__savis.size"); d.mouse.move(500, 400); d.mouse.wheel(0, -500); d.wait_for_timeout(200)
         ok(d.evaluate("__savis.size") > a, "wheel makes it bigger")
         ok(not errors, "no page errors", "; ".join(errors[:4]))

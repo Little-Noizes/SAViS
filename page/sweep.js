@@ -33,4 +33,6 @@ export function advice(s) {
   if (s.duration < 3) return 'A short sweep stands less clear of the background noise.';
   return '';
 }
+/** Which loudspeaker plays. `all` is one after another, in one go, so it is one recording. */
+export const OUTS = [{ key: 'left', name: 'Left' }, { key: 'right', name: 'Right' }, { key: 'both', name: 'Both' }, { key: 'all', name: 'Left, right, both' }];
 export const totalSeconds = (s) => s.duration + s.tailS;

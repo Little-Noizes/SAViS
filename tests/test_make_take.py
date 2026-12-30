@@ -8,7 +8,7 @@ from scipy.signal import fftconvolve
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
 from farina import add_tail_silence, exponential_sweep, inverse_filter  # noqa: E402
-from make_take import analyse  # noqa: E402
+from make_take import analyse, check_is_sweep, deconvolve, split_sweeps  # noqa: E402
 
 FS, C = 48000, 343.0
 ROOM, SPK, MIC = np.array([5.0, 4.0, 2.6]), np.array([1.8, 0.8, 1.2]), np.array([3.7, 0.8, 1.1])   # x, y, z up
@@ -65,6 +65,42 @@ class Take(unittest.TestCase):
         rec += 0.003 * np.random.default_rng(2).standard_normal(rec.shape)
         inv = inverse_filter(f1, f2, dur, FS, 10)
         self.check(analyse(np.column_stack([fftconvolve(c, inv) for c in rec.T]), FS))
+
+    def three_in_one(self, gains, cut=0.0, dur=1.0, tail=1.0):
+        """Left, right, both in one recording. Right is the same room turned round, and 4 ms further."""
+        left = simulate()
+        right = np.roll(left, int(0.004 * FS), 0) * [1, -1, 1, -1]
+        sweep = add_tail_silence(exponential_sweep(50, 20000, dur, FS, 0.5, 10), FS, tail)
+        parts = [left * gains[0], right * gains[1], left * gains[0] + right * gains[1]]
+        n = len(sweep)
+        rec = np.zeros((n * 4 + FS, 4))
+        for k, h in enumerate(parts):
+            y = np.column_stack([fftconvolve(sweep, c) for c in h.T])
+            rec[k * n + FS // 3:][:len(y)] += y
+        rec += 0.001 * np.random.default_rng(4).standard_normal(rec.shape)
+        ir = deconvolve(rec[int(cut * FS):], inverse_filter(50, 20000, dur, FS, 10))
+        return split_sweeps(ir, FS, dur + tail, ["left", "right", "both"])
+
+    def test_one_recording_of_left_right_both(self):
+        got = self.three_in_one([1, 1])
+        self.check(analyse(got["left"], FS))
+        a, b = (analyse(got[s], FS)["direct"]["az"] for s in ("left", "right"))
+        self.assertLess(abs(abs(a - b) - 180), 3)                       # each piece holds its own loudspeaker
+        self.assertIsNotNone(got["both"])
+
+    def test_a_silent_loudspeaker_is_named_not_guessed(self):
+        self.assertIsNone(self.three_in_one([1, 0])["right"])
+        with self.assertRaises(ValueError):
+            self.three_in_one([0, 1])
+        with self.assertRaises(ValueError):
+            self.three_in_one([1, 1], cut=2.0)                          # recording started after the first sweep
+
+    def test_wrong_sweep_is_refused(self):
+        rec = np.column_stack([fftconvolve(add_tail_silence(exponential_sweep(50, 20000, 3.0, FS, 0.5, 10), FS, 1.0), c) for c in simulate().T])
+        check_is_sweep(deconvolve(rec, inverse_filter(50, 20000, 3.0, FS, 10)), FS)
+        for f1, dur in ((50, 2.0), (20, 15.0), (50, 5.0)):
+            with self.assertRaises(ValueError):
+                check_is_sweep(deconvolve(rec, inverse_filter(f1, 20000, dur, FS, 10)), FS)
 
     def test_too_few_channels(self):
         with self.assertRaises(ValueError):

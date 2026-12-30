@@ -17,20 +17,44 @@ export const SPEED = 343;                 // m/s, air at about 20 degrees C
 export const GATE_DEG = 10, GATE_MS = 0.5; // roadmap section 6, stage 1 (proposed, to be agreed)
 export const MODEL_ABSORPTION = 0.2;      // assumed for every surface in the modelled take
 
+const wrap = (d) => ((d + 180) % 360 + 360) % 360 - 180;
+/** Compass angle of a direction seen from above: 0 is -z, positive to the left, like the mic's azimuth. */
+const compass = (v) => Math.atan2(-v[0], -v[2]) / DEG;
+const fromCompass = (d) => [-Math.sin(d * DEG), 0, -Math.cos(d * DEG)];
+
+/** The mic at `mic`, upright, its red dot turned to `facing` (compass angle, degrees). */
+export function micFrame(mic, facing) {
+  return { mic, facing, f: fromCompass(facing), left: fromCompass(facing + 90) };
+}
+
+/** Seen from the mic, is `left` on the left of `right`? */
+export const inOrder = (mic, left, right) => wrap(compass(sub(left, mic)) - compass(sub(right, mic))) > 0;
+
 /**
- * Where the mic is and which way it faces, from two touched points and the take.
- * The mic's heading is the one that puts the take's direct sound on the loudspeaker, so the mic
- * can face any way. The mic is taken to stand upright. Height is not used, so it is a check:
- * elevationMiss is how far the direct sound is from the loudspeaker up or down, in degrees.
+ * Which way the mic faces: the way that puts the direct sound on the loudspeaker that played.
+ *   heard : { left: azimuth of the direct sound, right: ... }, in the mic's frame. One or both
+ *   at    : { left: point, right: point }
+ * With both, there are two answers that should be the same: `apart` is how far they are from it, in
+ * degrees, and `swapped` says that exchanging left and right would make them agree.
+ * With none (only a recording of both at once), `middle` is taken to come from between the two.
  */
-export function registerSpeaker({ micTop, speaker, direct, micRadius = 0.05 }) {
-  const mic = [micTop[0], micTop[1] - micRadius, micTop[2]];
-  const v = sub(speaker, mic), flat = Math.hypot(v[0], v[2]);
-  if (flat < 0.3) return { ok: false, reason: 'The loudspeaker is less than 0.3 m from the mic, seen from above. Touch the front of the loudspeaker.' };
-  const a = -direct.az * DEG, h = [v[0] / flat, 0, v[2] / flat];
-  const f = [h[0] * Math.cos(a) + h[2] * Math.sin(a), 0, -h[0] * Math.sin(a) + h[2] * Math.cos(a)];
-  return { ok: true, mic, speaker: speaker.slice(), f, left: cross([0, 1, 0], f), dist: len(v),
-    elevationMiss: direct.el - Math.atan2(v[1], flat) / DEG };
+export function solveFacing(mic, at, heard, middle = null) {
+  const to = (p) => compass(sub(p, mic)), one = (side, az) => wrap(to(at[side]) - az);
+  const sides = ['left', 'right'].filter((s) => at[s] && Number.isFinite(heard[s]));
+  if (sides.length === 2) {
+    const l = one('left', heard.left), r = one('right', heard.right), apart = Math.abs(wrap(l - r));
+    const crossed = Math.abs(wrap(one('left', heard.right) - one('right', heard.left)));
+    return { facing: wrap(l + wrap(r - l) / 2), apart, swapped: apart > 15 && crossed < 10, from: 'both' };
+  }
+  if (sides.length === 1) return { facing: one(sides[0], heard[sides[0]]), apart: null, swapped: false, from: sides[0] };
+  if (middle !== null && at.left && at.right) return { facing: wrap(to(scale(add(at.left, at.right), 0.5)) - middle), apart: null, swapped: false, from: 'middle' };
+  return null;
+}
+
+/** How far the direct sound is above or below the loudspeaker, degrees. Not used for anything, so it is a check. */
+export function heightMiss(mic, speaker, el) {
+  const v = sub(speaker, mic);
+  return el - Math.atan2(v[1], Math.hypot(v[0], v[2])) / DEG;
 }
 
 /** Unit vector in the world for a direction in the mic's frame. */
@@ -163,9 +187,10 @@ export function bodyShape(dirs, spikes, floorDb, widthDeg = 7) {
   return { radius: Array.from(energy, (e) => (e > 0 ? spikeLength(10 * Math.log10(e / max), floorDb) : 0)), delay };
 }
 
-/** Box used by the modelled take when the headset gives no scan: 5 x 4 x 2.6 m, or more to fit. */
-export function madeUpRoom(mic, speaker) {
-  const c = scale(add(mic, speaker), 0.5), half = (i, w) => Math.max(w / 2, Math.abs(mic[i] - speaker[i]) / 2 + 0.5);
-  const x = half(0, 5), z = half(2, 4), top = Math.max(2.6, mic[1] + 0.3, speaker[1] + 0.3);
+/** Box used by the modelled take when the headset gives no scan: 5 x 4 x 2.6 m, or more to fit all the points. */
+export function madeUpRoom(...points) {
+  const of = (i) => points.map((p) => p[i]), lo = (i) => Math.min(...of(i)), hi = (i) => Math.max(...of(i));
+  const c = [0, 1, 2].map((i) => (lo(i) + hi(i)) / 2), half = (i, w) => Math.max(w / 2, (hi(i) - lo(i)) / 2 + 0.5);
+  const x = half(0, 5), z = half(2, 4), top = Math.max(2.6, hi(1) + 0.3);
   return { min: [c[0] - x, 0, c[2] - z], max: [c[0] + x, top, c[2] + z] };
 }

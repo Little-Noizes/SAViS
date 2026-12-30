@@ -1,12 +1,15 @@
 /*
- * SAViS headset page: one loudspeaker's hedgehog at the mic, in see-through.
+ * SAViS headset page: the hedgehog of a left and a right loudspeaker at the mic, in see-through.
  *
  * Steps ("state"):
  *   scan     : wait for the headset's scan of the room (WebXR planes)
  *   scanAsk  : none came: offer to scan now
- *   mic, spk : two touched points. The heading comes from the direct sound (hedgehog.js)
- *   view     : the hedgehog. Both hands pinched and pulled apart = bigger
- *   sweep    : the sweep's settings, and play it from the laptop
+ *   how      : left and right, or one loudspeaker
+ *   mic, left, right : touched points, one at a time. The mic's facing comes from the direct
+ *              sound (hedgehog.js)
+ *   view     : the hedgehog. Both hands pinched and pulled apart = bigger. Until something is
+ *              measured there are no spikes, unless the estimate is asked for, and that is grey
+ *   sweep    : the sweep's settings, which loudspeaker, and play it from the laptop
  *
  * Touching a point uses the method that worked on the headset with ESpheraVision: right index
  * finger on the point, quick pinch with the left hand, and the point is where the finger was last
@@ -18,10 +21,10 @@
 import * as THREE from './vendor/three/three.module.min.js';
 import { stablePoint, panelTarget, panelStep, angleSeen } from './geometry.js';
 import { surfaceFromPlane, usablePlane, scanChanged, describeSurfaces, boxRoom, flatBasis, surfaceCorners } from './room.js';
-import { registerSpeaker, toWorld, modelTake, traceArrivals, spikeLength, resized, bodyShape, madeUpRoom, SPEED, SIZE_MIN, SIZE_MAX } from './hedgehog.js';
-import { DEFAULTS, ROWS, change, advice, totalSeconds } from './sweep.js';
+import { micFrame, solveFacing, heightMiss, inOrder, toWorld, modelTake, traceArrivals, spikeLength, resized, bodyShape, madeUpRoom, SPEED, SIZE_MIN, SIZE_MAX } from './hedgehog.js';
+import { DEFAULTS, ROWS, OUTS, change, advice, totalSeconds } from './sweep.js';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const query = new URLSearchParams(location.search);
 const num = (k, d) => { const v = parseFloat(query.get(k)); return Number.isFinite(v) ? v : d; };
 const SIM = query.has('sim');
@@ -47,10 +50,13 @@ const SURFACE_WORDS = { floor: 'floor', ceiling: 'ceiling', wall: 'wall' };
 
 let renderer, scene, camera, panel, panelCanvas, panelTex, probeDot, world, hog, audio = null;
 let state = 'idle', message = '', flash = null, panelDirty = true, panelPlaced = false, panelMoving = false, heading = null;
-let points = {}, reg = null, take = null, takes = [], takeIndex = -1, matches = [], surfaces = [], scanned = [], madeUp = false;
+let points = {}, solo = false, place = '', reg = null, take = null, takes = [], current = null, side = 'left', estimate = false, matches = [], surfaces = [], scanned = [], madeUp = false;
 let size = Math.min(SIZE_MAX, Math.max(SIZE_MIN, num('size', 0.6))), viewMode = 0, pinch = null, replay = null;
 let lastFrame = 0, lastRead = -1e9, scanT0 = 0, canCapture = false, captureAsked = false, planesGiven = false;
-let settings = { ...DEFAULTS }, server = null, lastTakeFile = null, settingsTouched = false;
+let settings = { ...DEFAULTS }, server = null, lastCount = null, settingsTouched = false, out = 'all';
+const GREY = 0xa9b4bf;                    // the estimate: never in the measured colours
+const SIDES = ['left', 'right', 'both'];
+const TOUCH = ['mic', 'left', 'right'];
 const VIEWS = ['Spikes', 'Body', 'Both'];
 const inputs = [null, null], pressed = [null, null], controllers = [], hands = [], beams = [], hover = [null, null];
 const probeBuf = [];
@@ -143,7 +149,7 @@ function onUp(i) {
   const wasPinch = !!pinch; release(i);
   if (!p || wasPinch) return;
   if (p.button) { if (hover[i] && hover[i].id === p.button.id) p.button.act(); return; }
-  if ((state === 'mic' || state === 'spk') && !(inputs[i] && inputs[i].hand === 'right' && inputs[i].isHand)) touch(p.still);
+  if (TOUCH.includes(state) && !(inputs[i] && inputs[i].hand === 'right' && inputs[i].isHand)) touch(p.still);
 }
 
 // Three frames when the headset draws slowly, 150 ms otherwise (found on ESpheraVision's tests).
@@ -155,41 +161,71 @@ function stillWindow() {
 function touch(s) {
   if (!s) { message = 'Your right hand is out of view. Hold it where the headset can see it.'; tone(false); panelDirty = true; return; }
   if (!s.still) { say('Not taken: the finger was moving', false); tone(false); return; }
-  if (state === 'mic') { points.mic = s.p; tone(true); say('Mic taken'); go('spk'); return; }
-  points.spk = s.p;
-  if (rebuild()) { tone(true); say('Loudspeaker taken'); go('view'); startReplay(); } else tone(false);
+  if (state !== 'mic' && Math.hypot(s.p[0] - points.mic[0], s.p[2] - points.mic[2]) < 0.3) { say('Too close to the mic', false); tone(false); return; }
+  if (state === 'right' && Math.hypot(...s.p.map((v, i) => v - points.left[i])) < 0.2) { say('That is the left loudspeaker again', false); tone(false); return; }
+  points[state] = s.p; tone(true);
+  say({ mic: 'Mic taken', left: solo ? 'Loudspeaker taken' : 'Left loudspeaker taken', right: 'Right loudspeaker taken' }[state]);
+  if (!ready()) { go(state === 'mic' ? 'left' : 'right'); return; }
+  rebuild(); go('view'); if (reg) startReplay();
 }
+const ready = () => !!(points.mic && points.left && (solo || points.right));
 
 /* ------------------------------------------------------------ takes */
 
 const measured = () => take && take.kind === 'measured';
 
+// One-loudspeaker recordings and left/right ones are kept apart. An impulse response that does not say fits either.
+const fits = (d) => (solo ? !!d.solo || d.sideKnown === false : !d.solo);
+// The recordings that belong together: the newest of each loudspeaker, for one place of the mic.
+function group() {
+  const out = {};
+  if (current !== null) for (const t of takes) if (t.data.set === current && fits(t.data) && !out[t.data.speaker]) out[t.data.speaker] = t.data;
+  return out;
+}
+const sets = () => [...new Set(takes.filter((t) => fits(t.data)).map((t) => t.data.set))];
+const when = (iso) => new Date(iso).toLocaleString('en-AU', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+
 // Work everything out again: after the points, a new take, or a change in the room scan.
 function rebuild() {
-  const mic = [points.mic[0], points.mic[1] - MIC_RADIUS, points.mic[2]];
+  if (!ready()) return;
+  const mic = [points.mic[0], points.mic[1] - MIC_RADIUS, points.mic[2]], at = solo ? { left: points.left } : { left: points.left, right: points.right };
   madeUp = SIM || !scanned.length;
-  if (!scanned.length) { const r = madeUpRoom(mic, points.spk); surfaces = boxRoom(r.min, r.max); } else surfaces = scanned;
-  const t = takeIndex >= 0 ? takes[takeIndex].data : modelTake(points.spk, mic, surfaces);
-  const r = registerSpeaker({ micTop: points.mic, speaker: points.spk, direct: t.direct, micRadius: MIC_RADIUS });
-  if (!r.ok) { message = r.reason; panelDirty = true; return false; }
-  take = t; reg = r;
-  // Without a scan only the floor is real (the headset knows its height), so a measured take is only tied to that.
-  matches = traceArrivals(take, reg, !madeUp || !measured() ? surfaces : SIM ? [] : surfaces.filter((s) => s.label === 'floor'));
-  draw();
-  return true;
+  if (!scanned.length) { const r = madeUpRoom(mic, ...Object.values(at)); surfaces = boxRoom(r.min, r.max); } else surfaces = scanned;
+  const got = group();
+  take = null; reg = null; matches = []; replay = null;
+  if (estimate) {
+    if (side === 'both') side = 'left';
+    take = modelTake(at[side], mic, surfaces);
+    reg = micFrame(mic, solveFacing(mic, { left: at[side] }, { left: take.direct.az }).facing);
+  } else if (Object.keys(got).length) {
+    if (!got[side]) side = SIDES.find((s) => got[s]);
+    take = got[side];
+    const solved = solveFacing(mic, at, { left: got.left && got.left.direct.az, right: got.right && got.right.direct.az }, got.both ? got.both.direct.az : null);
+    reg = { ...micFrame(mic, solved.facing), solved, sameWay: !!(got.left && got.right) && Math.abs(((got.left.direct.az - got.right.direct.az + 540) % 360) - 180) < 5 };
+  }
+  if (reg) {
+    const far = (p) => Math.hypot(...p.map((v, i) => v - mic[i]));
+    reg.speaker = side === 'both' ? null : at[side];
+    reg.sources = side === 'both' ? Object.values(at) : [at[side]];
+    reg.far = reg.sources.map(far); reg.dist = Math.min(...reg.far);
+    if (reg.speaker) {
+      reg.elevationMiss = heightMiss(mic, reg.speaker, take.direct.el);
+      // Without a scan only the floor is real (the headset knows its height), so a measured take is only tied to that.
+      matches = traceArrivals(take, reg, !madeUp || !measured() ? surfaces : SIM ? [] : surfaces.filter((s) => s.label === 'floor'));
+    }
+  }
+  draw(mic, at);
 }
 
 async function loadTakes() {
   try {
-    const list = (await (await fetch('./takes/index.json', { cache: 'no-store' })).json()).takes.slice(0, 12);
-    const out = [];
-    for (const t of list) {
+    const list = (await (await fetch('./takes/index.json', { cache: 'no-store' })).json()).takes.slice(0, 30);
+    const got = await Promise.all(list.map(async (t) => {
       const data = await (await fetch(`./takes/${encodeURIComponent(t.file)}`, { cache: 'no-store' })).json();
-      if (data.format === 'savis-take' && data.version === 1) out.push({ file: t.file, name: t.name, data });
-    }
-    takes = out; takeIndex = out.length ? 0 : -1;
-    lastTakeFile = out.length ? `${out[0].file} ${out[0].data.made}` : '';
-  } catch (e) { takes = []; takeIndex = -1; }
+      return data.format === 'savis-take' && data.version === 1 ? { file: t.file, data: { ...data, set: data.set || t.file, speaker: data.speaker || 'left' } } : null;
+    }));
+    takes = got.filter(Boolean);
+  } catch (e) { takes = []; }
 }
 
 // The laptop: what the loudspeaker is doing, and whether a recording has become a take.
@@ -197,12 +233,20 @@ async function pollServer() {
   try {
     const r = await fetch('/state', { cache: 'no-store' });
     const s = r.ok && (r.headers.get('Content-Type') || '').includes('json') ? await r.json() : null;
-    const was = server && server.recording;
+    const first = lastCount === null;
     server = s && s.savis ? s : null;
-    if (server && !settingsTouched && !was) settings = { ...server.sweep };
-    if (server && was && server.recording.phase !== was.phase && server.recording.phase === 'done') {
-      const before = lastTakeFile; await loadTakes();
-      if (lastTakeFile !== before && points.spk && rebuild()) { say('New recording'); go('view'); startReplay(); }
+    if (server && !settingsTouched && first) settings = { ...server.sweep };
+    if (server && server.recording.count !== lastCount) {
+      const fresh = !first && server.recording.phase === 'done';
+      lastCount = server.recording.count;
+      if (fresh) {
+        await loadTakes();
+        if (takes.length && fits(takes[0].data)) {             // newest first: the one just made
+          const busy = ['asked', 'countdown', 'playing'].includes(server.play.phase);
+          current = takes[0].data.set; side = takes[0].data.speaker; estimate = false;
+          if (ready()) { rebuild(); say('New recording'); if (!busy) { go('view'); startReplay(); } }
+        }
+      }
     }
   } catch (e) { server = null; }
   if (state === 'sweep') panelDirty = true;
@@ -258,29 +302,39 @@ function bodyGrid() {                                    // a ball of 5,120 tria
   }
 }
 
-function draw() {
-  clear(world);
-  const mic = V(reg.mic), spk = V(reg.speaker);
+function draw(micAt, at) {
+  clear(world); hog = null;
+  const mic = V(micAt);
   // the room, faintly, so a scan that is off can be seen to be off
   for (const s of surfaces) {
     const c = surfaceCorners(s).map(V);
     world.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(c), new THREE.LineBasicMaterial({ color: madeUp ? 0xffd166 : 0x9fd8ff, transparent: true, opacity: madeUp ? 0.6 : 0.3 })));
   }
-  const box = new THREE.Mesh(new THREE.SphereGeometry(0.03, 20, 14), new THREE.MeshBasicMaterial({ color: 0xffffff }));
-  box.position.copy(spk); world.add(box);
-  const tag = label('loudspeaker'); tag.position.copy(spk).y += 0.1; world.add(tag);
+  for (const [name, p] of Object.entries(at)) {
+    const on = !reg || side === 'both' || side === name;
+    const ball = new THREE.Mesh(new THREE.SphereGeometry(0.03, 20, 14), new THREE.MeshBasicMaterial({ color: on ? 0xffffff : 0x5d6975 }));
+    ball.position.copy(V(p)); world.add(ball);
+    const tag = label(solo ? 'loudspeaker' : name, on ? '#ffffff' : '#9aa7b4'); tag.position.copy(V(p)).y += 0.1; world.add(tag);
+  }
+  const words = label(!reg ? 'mic: nothing measured yet' : measured() ? `measured: ${solo ? 'loudspeaker' : side}` : 'ESTIMATE, NOT MEASURED', !reg ? '#9aa7b4' : measured() ? '#9fe0c0' : '#ffd166');
+  words.position.copy(mic).y += 0.3; world.add(words);
+  if (!reg) {
+    const dot = new THREE.Mesh(new THREE.SphereGeometry(0.02, 20, 14), new THREE.MeshBasicMaterial({ color: GREY })); dot.position.copy(mic); world.add(dot);
+    return;
+  }
+  const tint = (t) => (measured() ? band(t).color : GREY);
 
   // the hedgehog: unit size, in the mic's frame turned into the world. `hog` is scaled by the hands
   hog = new THREE.Group(); hog.position.copy(mic); hog.scale.setScalar(size); world.add(hog);
   const spikes = [...take.spikes].sort((a, b) => a[0] - b[0]).map((s) => ({ t: s[0], len: spikeLength(s[3], FLOOR_DB), dir: V(toWorld(reg, s[1], s[2])) })).filter((s) => s.len > 0.01);
   const cone = new THREE.ConeGeometry(1, 1, 7, 1, true).translate(0, 0.5, 0);
-  const mesh = new THREE.InstancedMesh(cone, new THREE.MeshLambertMaterial({ side: THREE.DoubleSide }), Math.max(1, spikes.length));
+  const mesh = new THREE.InstancedMesh(cone, new THREE.MeshLambertMaterial(measured() ? { side: THREE.DoubleSide } : { side: THREE.DoubleSide, wireframe: true, transparent: true, opacity: 0.6 }), Math.max(1, spikes.length));
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0), col = new THREE.Color(), zero = new THREE.Vector3();
   const wide = take.spikes.length > 200 ? 0.012 : 0.022;
   spikes.forEach((s, i) => {
     q.setFromUnitVectors(up, s.dir);
     m.compose(zero, q, new THREE.Vector3(wide * (0.5 + 0.5 * s.len), s.len, wide * (0.5 + 0.5 * s.len)));
-    mesh.setMatrixAt(i, m); mesh.setColorAt(i, col.setHex(band(s.t).color));
+    mesh.setMatrixAt(i, m); mesh.setColorAt(i, col.setHex(tint(s.t)));
   });
   mesh.count = spikes.length; mesh.frustumCulled = false; hog.add(mesh);
   hog.userData = { mesh, times: spikes.map((s) => s.t) };
@@ -289,23 +343,24 @@ function draw() {
   const inMic = bodyDirs.map((d) => [d[0] * reg.f[0] + d[2] * reg.f[2], d[0] * reg.left[0] + d[2] * reg.left[2], d[1]]);
   const shape = bodyShape(inMic, take.spikes, FLOOR_DB, take.spikes.length > 200 ? 6 : 9);
   const pos = [], cols = [];
-  bodyDirs.forEach((d, i) => { const r = Math.max(0.03, shape.radius[i]); pos.push(d[0] * r, d[1] * r, d[2] * r); col.setHex(band(shape.delay[i]).color); cols.push(col.r, col.g, col.b); });
+  bodyDirs.forEach((d, i) => { const r = Math.max(0.03, shape.radius[i]); pos.push(d[0] * r, d[1] * r, d[2] * r); col.setHex(tint(shape.delay[i])); cols.push(col.r, col.g, col.b); });
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
   g.setIndex(bodyIndex); g.computeVertexNormals();
-  const body = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: true, transparent: true, opacity: 0.9 }));
+  const body = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: true, transparent: true, opacity: 0.9, wireframe: !measured() }));
   body.frustumCulled = false; hog.add(body); hog.userData.body = body;
 
   // the paths: loudspeaker > surface > mic, only for arrivals that passed the gate
-  const paths = [{ stops: [spk, mic], t: 0, color: 0xffffff }];
-  world.add(rod(spk, mic, 0.0025, 0xffffff, 0.8));
+  const spk = V(reg.sources[0]);
+  const paths = reg.sources.map((p, i) => ({ stops: [V(p), mic], t: (reg.far[i] - reg.dist) / SPEED * 1000, color: tint(0) }));
+  for (const p of paths) world.add(rod(...p.stops, 0.0025, tint(0), 0.8));
   for (const x of matches) {
-    const p = V(x.point), c = band(x.arrival.t).color, n = V(x.normal);
+    const p = V(x.point), c = tint(x.arrival.t), n = V(x.normal);
     world.add(rod(spk, p, 0.002, c, 0.55), rod(p, mic, 0.003, c, 0.9));
     const b = flatBasis(x.normal, reg.f), patch = new THREE.Mesh(new THREE.CircleGeometry(0.05 + 0.2 * spikeLength(x.arrival.db, FLOOR_DB), 40), new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: 0.45, depthWrite: false, side: THREE.DoubleSide }));
     patch.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(V(b.x), V(b.y), V(b.z)));
     patch.position.copy(p).addScaledVector(n, 0.004); world.add(patch);
-    const text = label(`${SURFACE_WORDS[x.label] || x.label}  ${x.arrival.t.toFixed(1)} ms  ${x.arrival.db.toFixed(0)} dB`, css(c));
+    const text = label(`${SURFACE_WORDS[x.label] || x.label}  ${measured() ? '' : 'est. '}${x.arrival.t.toFixed(1)} ms  ${x.arrival.db.toFixed(0)} dB`, css(c));
     text.position.copy(p).addScaledVector(n, 0.12); world.add(text);
     paths.push({ stops: [spk, p, mic], t: x.arrival.t, color: c });
   }
@@ -334,7 +389,7 @@ function startReplay() {
   showView(); panelDirty = true;
 }
 function stepReplay(now) {
-  if (!replay) return;
+  if (!replay || !hog) return;
   const ms = (now - replay.t0) / SLOW, { mesh, times } = hog.userData, over = ms > replay.end;
   let n = 0; while (n < times.length && times[n] + replay.direct <= ms) n++;
   mesh.count = over ? times.length : n;
@@ -383,56 +438,98 @@ function drawPanel() {
   if (state === 'scanAsk') {
     title('No scan of this room yet'); text('The scan says which wall, floor or ceiling a reflection comes off. It takes a minute or two.', 180);
     button('scan', 'Scan the room', 40, 420, 460, 120, askCapture, true, true);
-    button('noscan', 'Carry on without', 524, 420, 460, 120, () => { say('No scan: made-up walls', false); go('mic'); });
+    button('noscan', 'Carry on without', 524, 420, 460, 120, () => { say('No scan: made-up walls', false); go('how'); });
   }
-  if (state === 'mic' || state === 'spk') {
-    title(state === 'mic' ? 'Point 1 of 2: the mic' : 'Point 2 of 2: the loudspeaker');
-    let y = text(`1.  Put your ${tip} on ${state === 'mic' ? 'the top of the mic' : 'the front of the loudspeaker, at the tweeter'}.`, 180);
+  if (state === 'how') {
+    title('Which loudspeakers?'); text('You touch them one at a time. The sweep can then play from the left one, the right one, or both.', 180);
+    button('two', 'Left and right', 40, 420, 460, 120, () => { solo = false; go('mic'); }, true, true);
+    button('one', 'One loudspeaker', 524, 420, 460, 120, () => { solo = true; go('mic'); });
+  }
+  if (TOUCH.includes(state)) {
+    const n = TOUCH.indexOf(state) + 1, what = { mic: 'the mic', left: solo ? 'the loudspeaker' : 'LEFT loudspeaker', right: 'RIGHT loudspeaker' }[state];
+    title(`Point ${n} of ${solo ? 2 : 3}: ${what}`);
+    let y = text(`1.  Put your ${tip} on ${state === 'mic' ? 'the top of the mic' : `the front of ${solo ? 'the' : `the ${state}`} loudspeaker, at the tweeter`}.`, 180);
     y = text('2.  Hold still until the dot turns green.', y + 16); y = text(`3.  ${confirm}`, y + 16);
-    text(scanned.length ? `Room: ${describeSurfaces(scanned)}.` : 'No room scan.', y + 40, '#9aa7b4', 30);
+    if (state === 'left' && !solo) y = text('Left as you see it from the mic.', y + 24, '#ffd9b0', 32);
+    text(scanned.length ? `Room: ${describeSurfaces(scanned)}.` : 'No room scan.', y + 24, '#9aa7b4', 30);
   }
   if (state === 'view') {
-    title(measured() ? 'Measured' : 'Modelled, not measured');
-    let y = text(measured() ? take.name : `Worked out from ${madeUp ? 'made-up walls (yellow)' : 'your room scan'}, to try the view.`, 156, measured() ? '#9fe0c0' : '#ffd166', 32);
-    y = text(`${matches.length} reflection${matches.length === 1 ? '' : 's'} tied to a surface.${measured() && madeUp ? (SIM ? ' This screen does not know the room.' : ' No scan, so only the floor could be checked.') : ''}`, y + 6, '#dbe6ef', 32);
-    if (measured()) {
-      const miss = Math.abs(reg.elevationMiss);
-      y = text(`Height check: direct sound ${miss.toFixed(0)}° from the loudspeaker.${miss > 15 ? ' Too much: take the points again.' : ''}`, y + 6, miss > 15 ? '#ffb3b3' : '#dbe6ef', 32);
+    const got = group(), warn = '#ffb3b3', plain = '#dbe6ef', saved = sets();
+    let y = 156;
+    if (!solo && !inOrder(points.mic, points.left, points.right)) y = text('Seen from the mic, your left loudspeaker is on the right. If that is not meant, take new points.', y, warn, 32);
+    if (!reg) {
+      title('Nothing measured yet');
+      y = text('So there are no spikes. Press Measure to play a sweep and record it.', y, plain, 34);
+      if (takes.length && saved.length) y = text(`The last saved recording is from ${when(takes.find((t) => t.data.set === saved[0]).data.made)}. Press Saved to show it, if the mic and loudspeakers have not moved.`, y + 14, '#9aa7b4', 32);
+      text('Estimate draws a guess from the walls in grey. No sound is involved.', y + 14, '#9aa7b4', 32);
+    } else if (!measured()) {
+      title('Estimate, NOT measured');
+      y = text(`A drawing worked out from ${madeUp ? 'made-up walls' : 'your room scan'}. No sound has been played or recorded for it.`, y, '#ffd166', 34);
+      text('It is grey. Measured spikes are in colour.', y + 10, plain, 32);
+    } else {
+      title(`Measured: ${solo ? 'loudspeaker' : { left: 'left', right: 'right', both: 'both at once' }[side]}`);
+      y = text(`${take.name}, ${when(take.made)}${current === place ? '' : '. Saved: right only if nothing has moved since.'}`, y, current === place ? '#9fe0c0' : '#ffd166', 30);
+      if (side === 'both') {
+        y = text('Two loudspeakers together, so an arrival can be from either. No reflection is tied to a surface.', y + 4, plain, 30);
+        if (reg.solved.from === 'middle') y = text('Turned as if the first sound came from halfway between them. Measure left or right to be sure.', y + 4, '#ffd166', 30);
+      } else {
+        const miss = Math.abs(reg.elevationMiss);
+        y = text(`${matches.length} reflection${matches.length === 1 ? '' : 's'} tied to a surface.${madeUp ? (SIM ? ' This screen does not know the room.' : ' No scan, so only the floor could be checked.') : ''}`, y + 4, plain, 30);
+        y = text(`Height check: ${miss.toFixed(0)}° off the loudspeaker.${miss > 15 ? ' Too much: take new points.' : ''}`, y + 4, miss > 15 ? warn : plain, 30);
+      }
+      const { apart, swapped } = reg.solved;
+      if (apart !== null) {
+        y = text(swapped ? 'Left and right look swapped: check the cables, or the order you touched them.'
+          : apart > 10 && reg.sameWay ? 'Left and right came from the same direction. Is the sound output set to mono?'
+            : `Left and right agree on where the mic faces to ${apart.toFixed(0)}°.${apart > 10 ? ' Too far apart: take new points.' : ''}`, y + 4, swapped || apart > 10 ? warn : plain, 30);
+      }
+      let x = 40; g.font = `500 28px ${F}`;
+      for (const b of BANDS) { g.fillStyle = css(b.color); g.beginPath(); g.arc(x + 12, y + 24, 11, 0, 7); g.fill(); g.fillText(b.name, x + 32, y + 9); x += g.measureText(b.name).width + 56; }
     }
-    let x = 40; g.font = `500 28px ${F}`;
-    for (const b of BANDS) { g.fillStyle = css(b.color); g.beginPath(); g.arc(x + 12, y + 32, 11, 0, 7); g.fill(); g.fillText(b.name, x + 32, y + 17); x += g.measureText(b.name).width + 56; }
-    y = text(`Size: pinch with both hands and pull apart. Now ${(size * 100).toFixed(0)} cm for 0 dB.`, y + 70, '#9aa7b4', 30);
-    const b0 = 520, w = 300, h = 100;
-    button('view', `Show: ${VIEWS[viewMode]}`, 40, b0, w, h, () => { viewMode = (viewMode + 1) % 3; showView(); });
-    button('replay', replay ? 'Playing...' : 'Slow motion', 362, b0, w, h, startReplay);
-    button('points', 'New points', 684, b0, w, h, newPoints);
-    button('take', takes.length ? 'Next take' : 'No takes yet', 40, b0 + 120, w, h, nextTake, takes.length > 0);
-    button('measure', 'Measure', 362, b0 + 120, 622, h, () => go('sweep'), true, true);
-    if (replay) text(`Slowed ${SLOW} times.`, b0 + 240, '#9aa7b4', 30);
+    if (reg) text(replay ? `Slowed ${SLOW} times.` : `Size: pinch with both hands and pull apart. Now ${(size * 100).toFixed(0)} cm.`, 484, '#9aa7b4', 28);
+    const w = 300, h = 96, X = [40, 362, 684];
+    if (reg && !solo) SIDES.forEach((s, i) => button(s, { left: 'Left', right: 'Right', both: 'Both' }[s], X[i], 534, w, h, () => { side = s; rebuild(); startReplay(); }, estimate ? s !== 'both' : !!got[s], side === s));
+    button('view', `Show: ${VIEWS[viewMode]}`, X[0], 650, w, h, () => { viewMode = (viewMode + 1) % 3; showView(); }, !!reg);
+    button('replay', replay ? 'Playing...' : 'Slow motion', X[1], 650, w, h, startReplay, !!reg);
+    button('points', 'New points', X[2], 650, w, h, () => newPoints());
+    button('take', saved.length > 1 && current !== null ? 'Next saved' : 'Saved', X[0], 766, w, h, nextSaved, saved.length > 0);
+    button('estimate', estimate ? 'Hide estimate' : 'Estimate', X[1], 766, w, h, () => { estimate = !estimate; rebuild(); if (reg) startReplay(); });
+    button('measure', 'Measure', X[2], 766, w, h, () => go('sweep'), true, !reg || estimate);
   }
   if (state === 'sweep') {
     title('Sweep'); const busy = server && ['asked', 'countdown', 'playing'].includes(server.play.phase);
     ROWS.forEach((r, i) => {
-      const y = 158 + i * 66; g.fillStyle = '#dbe6ef'; g.font = `400 34px ${F}`; g.fillText(r.name, 40, y + 10);
-      g.textAlign = 'center'; g.fillStyle = '#fff'; g.font = `600 34px ${F}`; g.fillText(r.show(settings[r.key]), 660, y + 10, 330); g.textAlign = 'left';
-      for (const [d, x] of [[-1, 390], [1, 854]]) button(`${r.key}${d}`, d < 0 ? '\u2212' : '+', x, y, 130, 58, () => { settings = change(settings, r.key, d); settingsTouched = true; }, !busy);
+      const y = 152 + i * 58; g.fillStyle = '#dbe6ef'; g.font = `400 34px ${F}`; g.fillText(r.name, 40, y + 6);
+      g.textAlign = 'center'; g.fillStyle = '#fff'; g.font = `600 34px ${F}`; g.fillText(r.show(settings[r.key]), 660, y + 6, 330); g.textAlign = 'left';
+      for (const [d, x] of [[-1, 390], [1, 854]]) button(`${r.key}${d}`, d < 0 ? '\u2212' : '+', x, y, 130, 50, () => { settings = change(settings, r.key, d); settingsTouched = true; }, !busy);
     });
-    const y = 158 + ROWS.length * 66 + 12, says = {
-      asked: 'Starting...', countdown: 'Sweep in 5 seconds. Reaper recording? Be still.', playing: `Playing, ${totalSeconds(settings)} s in all. Be still.`,
-      done: 'Played. Save the ambisonic recording in the recordings folder. The hedgehog then appears here.', stopped: 'Stopped.', failed: 'The laptop could not play it.' };
+    if (!solo) OUTS.forEach((o, i) => button(`out-${o.key}`, o.name, [40, 226, 412, 598][i], 566, i < 3 ? 174 : 386, 64, () => { out = o.key; }, !busy, out === o.key));
+    const y = solo ? 570 : 642, play = server ? server.play : {}, n = play.steps ? play.steps.length : 1;
+    const now = solo || !play.step ? 'Playing' : `Playing ${play.step.toUpperCase()}${n > 1 ? ` (${play.steps.indexOf(play.step) + 1} of ${n})` : ''}`;
+    const says = {
+      asked: 'Starting...', countdown: 'Sweep in 5 seconds. Reaper recording? Be still.', playing: `${now}. ${n > 1 ? 'Keep Reaper recording until all three are done. ' : ''}Be still.`,
+      done: `Played. Stop Reaper and render ${n > 1 ? 'the whole recording, not cut up,' : 'it'} as third order, ACN, SN3D, into the recordings folder.`, stopped: 'Stopped.', failed: 'The laptop could not play it.' };
     const rec = server && server.recording.phase !== 'waiting' ? { working: 'Working on ', done: '', failed: 'Not used: ' }[server.recording.phase] + server.recording.note : '';
-    const line = message || (!server ? 'No connection to SAViS on the laptop.' : rec || says[server.play.phase] || (!server.speaker ? 'On the laptop: open the loudspeaker page and press Ready to play.' : advice(settings) || 'Start recording in Reaper, then play.'));
-    text(line, y, message || !server || (server.recording.phase === 'failed') ? '#ffb3b3' : '#ffd9b0', 32);
-    button('back', 'Back', 40, 776, 300, 100, () => go('view'));
-    if (busy) button('stop', 'Stop', 362, 776, 622, 100, () => post({ action: 'stop' }), true, true);
-    else button('play', 'Play the sweep', 362, 776, 622, 100, () => post({ action: 'play', settings }), !!server, true);
+    const line = message || (!server ? 'No connection to SAViS on the laptop.' : rec || says[play.phase] || (!server.speaker ? 'On the laptop: open the loudspeaker page and press Ready to play.' : advice(settings) || `Start recording in Reaper, then play. ${out === 'all' && !solo ? `One recording, ${3 * totalSeconds(settings)} s.` : `${totalSeconds(settings)} s.`}`));
+    text(line, y, message || !server || (server.recording.phase === 'failed') ? '#ffb3b3' : '#ffd9b0', 30);
+    button('back', 'Back', 40, 784, 300, 92, () => go('view'));
+    if (busy) button('stop', 'Stop', 362, 784, 622, 92, () => post({ action: 'stop' }), true, true);
+    else button('play', 'Play the sweep', 362, 784, 622, 92, () => post({ action: 'play', settings, out: solo ? 'both' : out, solo, place }), !!server, true);
   }
-  if (message && state !== 'sweep') text(message, 790, '#ffb3b3', 32);
+  if (message && state !== 'sweep' && state !== 'view') text(message, 790, '#ffb3b3', 32);
   panelTex.needsUpdate = true;
 }
 
-function newPoints() { points = {}; reg = null; take = null; matches = []; replay = null; hog = null; clear(world); go('mic'); }
-function nextTake() { takeIndex = takeIndex + 1 >= takes.length ? -1 : takeIndex + 1; if (rebuild()) startReplay(); }
+// keep: the headset lost its place, but nothing in the room moved, so what was measured still counts.
+function newPoints(keep = false) {
+  points = {}; reg = null; take = null; matches = []; replay = null; hog = null; clear(world);
+  if (!keep) { place = `p${Date.now().toString(36)}`; current = place; estimate = false; side = 'left'; }
+  go(keep ? 'mic' : 'how');
+}
+function nextSaved() {
+  const list = sets(), i = estimate ? list.indexOf(current) - 1 : list.indexOf(current);
+  current = list[(i + 1) % list.length]; estimate = false; rebuild(); startReplay();
+}
 
 const ray = new THREE.Raycaster(), TMP = new THREE.Vector3(), Q = new THREE.Quaternion();
 function buttonAt(origin, dir) {
@@ -457,7 +554,7 @@ function updateHover() {
 function placePanel(dt) {
   const cam = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera;
   const p = cam.getWorldPosition(new THREE.Vector3()), d = cam.getWorldDirection(new THREE.Vector3()), head = A(p);
-  const menu = state === 'view' || state === 'sweep' || state === 'scanAsk';
+  const menu = state === 'view' || state === 'sweep' || state === 'scanAsk' || state === 'how';
   const t = panelTarget(head, A(d), { upDeg: menu ? -20 : 16, dist: 0.7, lastHeading: heading }); heading = t.heading;
   if (!panelPlaced) { panel.position.set(...t.p); panelPlaced = true; }
   const at = A(panel.position), off = angleSeen(head, at, t.p), dist = p.distanceTo(panel.position);
@@ -484,18 +581,18 @@ function readRoom(frame, now) {
   }
   if (!scanChanged(scanned, list)) return;
   scanned = list; panelDirty = true;
-  if (reg) rebuild();
+  if (ready()) rebuild();
 }
 function scanStep(now) {
   if (state !== 'scan' && state !== 'scanAsk') return;
-  if (scanned.length) { say(`Room scan: ${describeSurfaces(scanned)}`); go('mic'); }
+  if (scanned.length) { say(`Room scan: ${describeSurfaces(scanned)}`); go('how'); }
   else if (state === 'scan' && now - scanT0 > (captureAsked ? 60000 : 3000)) {
-    if (planesGiven && canCapture && !captureAsked) go('scanAsk'); else { say('No room scan: made-up walls', false); go('mic'); }
+    if (planesGiven && canCapture && !captureAsked) go('scanAsk'); else { say('No room scan: made-up walls', false); go('how'); }
   }
 }
 function askCapture() {
   captureAsked = true; scanT0 = performance.now(); go('scan');
-  renderer.xr.getSession().initiateRoomCapture().catch(() => { say('The headset did not scan', false); go('mic'); });
+  renderer.xr.getSession().initiateRoomCapture().catch(() => { say('The headset did not scan', false); go('how'); });
 }
 
 /* ------------------------------------------------------------ frames */
@@ -505,7 +602,7 @@ function frame(time, xrFrame) {
     const now = performance.now(), dt = Math.min(0.1, (now - lastFrame) / 1000 || 0.016); lastFrame = now;
     if (renderer.xr.isPresenting) {
       readRoom(xrFrame, now); scanStep(now);
-      const touching = state === 'mic' || state === 'spk', p = touching ? probePoint() : null;
+      const touching = TOUCH.includes(state), p = touching ? probePoint() : null;
       probeDot.visible = !!p;
       if (p) {
         probeDot.position.copy(p); probeBuf.push({ t: now, p: A(p) });
@@ -540,7 +637,7 @@ async function start() {
     canCapture = typeof session.initiateRoomCapture === 'function';
     captureAsked = false; scanned = []; panelPlaced = false; scanT0 = performance.now(); newPoints(); go('scan');
     // The headset found itself again somewhere else: the points no longer mean anything.
-    renderer.xr.getReferenceSpace().addEventListener('reset', () => { newPoints(); message = 'The headset lost its place. Take the two points again.'; });
+    renderer.xr.getReferenceSpace().addEventListener('reset', () => { const chosen = ready(); newPoints(chosen); message = `The headset lost its place. Take the points again.${chosen ? ' Your recordings are kept.' : ''}`; });
     session.addEventListener('end', () => { renderer.setAnimationLoop(null); state = 'idle'; pressed.fill(null); pinch = null; status('See-through ended. Press Start to go again.'); });
     renderer.setAnimationLoop(frame);
     status('Running in the headset.');
@@ -552,7 +649,7 @@ async function preview() {
   document.body.classList.add('sim'); init(); await loadTakes();
   scene.background = new THREE.Color(0x1c2128);
   scanned = boxRoom([-2.5, 0, -2], [2.5, 2.6, 2]);
-  points = { mic: [0.7, 1.25, 0.6], spk: [-1.3, 1.2, -1.2] };
+  points = { mic: [0.7, 1.25, 0.6], left: [-1.3, 1.2, 0.9], right: [-1.1, 1.2, -1.2] };
   camera.add(panel); scene.add(camera); panel.position.set(0.56, -0.12, -1.05); panel.rotation.y = -0.25;
   let az = 0.5, el = 0.32, drag = null; const dom = renderer.domElement;
   const aim = () => { camera.position.set(0.3 + 4.4 * Math.sin(az) * Math.cos(el), 1.1 + 4.4 * Math.sin(el), 4.4 * Math.cos(az) * Math.cos(el)); camera.lookAt(0.4, 1.0, 0); camera.updateMatrixWorld(true); };
@@ -564,14 +661,15 @@ async function preview() {
   });
   window.addEventListener('pointerup', (e) => { if (drag && drag.button) { drag.button.act(); panelDirty = true; } drag = null; });
   dom.addEventListener('wheel', (e) => { size = resized(size, 1, Math.exp(-e.deltaY * 0.001)); panelDirty = true; }, { passive: true });
-  aim(); rebuild(); go('view'); startReplay(); renderer.setAnimationLoop(frame);
+  if (takes.length) { solo = !!takes[0].data.solo; current = takes[0].data.set; side = takes[0].data.speaker; }
+  aim(); rebuild(); go('view'); if (reg) startReplay(); renderer.setAnimationLoop(frame);
 }
 
 /* for the tests */
 window.__savis = {
   get state() { return state; }, get size() { return size; }, get matches() { return matches; }, get take() { return take; }, get reg() { return reg; },
   get message() { return message; }, get settings() { return settings; }, get server() { return server; }, get scanned() { return scanned.length; }, get viewMode() { return viewMode; },
-  get replaying() { return !!replay; }, get points() { return points; }, get flash() { return flash && flash.text; },
+  get replaying() { return !!replay; }, get points() { return points; }, get side() { return side; }, get out() { return out; }, get flash() { return flash && flash.text; },
   // where a button is in the world, so a test can point a hand at it
   button(id) { const b = buttons.find((x) => x.id === id); if (!b) return null; panel.updateMatrixWorld(true); return A(panel.localToWorld(new THREE.Vector3(((b.x + b.w / 2) / 1024 - 0.5) * 0.46, (0.5 - (b.y + b.h / 2) / 900) * 0.46 * 900 / 1024, 0))); },
 };

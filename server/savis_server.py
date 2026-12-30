@@ -6,7 +6,8 @@ SAViS server. Runs on the laptop, and does three things:
      mode on an https page). The certificate is made here on first run, so the headset's browser
      warns once: Advanced, then Proceed;
   2. makes the sweep the headset asks for (tools/farina.py, from ESGE) and has the loudspeaker
-     page, open in this computer's own browser, play it;
+     page, open in this computer's own browser, play it: from the left loudspeaker, the right,
+     both together, or left, right and both one after another;
   3. watches the recordings folder. An ambisonic recording of that sweep (ACN, SN3D), or a ready
      impulse response with _IR in its name, becomes a take the headset loads by itself.
 
@@ -21,6 +22,7 @@ import io
 import ipaddress
 import json
 import os
+import re
 import socket
 import ssl
 import sys
@@ -33,13 +35,24 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import soundfile as sf  # noqa: E402
+import numpy as np  # noqa: E402
 from farina import add_tail_silence, exponential_sweep, inverse_filter  # noqa: E402
-from make_take import deconvolve, make_take, read_wav, write_take  # noqa: E402
+from make_take import check_is_sweep, deconvolve, make_take, read_wav, split_sweeps, write_take  # noqa: E402
 
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".json": "application/json", ".png": "image/png"}
 DEFAULTS = {"f1": 20, "f2": 20000, "duration": 15, "amplitude": 0.5, "fadeOutMs": 10, "tailS": 2, "fs": 48000}
 LIMITS = {"f1": (1, 20000), "f2": (100, 48000), "duration": (0.5, 60), "amplitude": (0.01, 1),
           "fadeOutMs": (0, 1000), "tailS": (0, 60)}
+
+
+SIDES = {"left": ["left"], "right": ["right"], "both": ["both"], "all": ["left", "right", "both"]}
+WORDS = {"left": "left", "l": "left", "right": "right", "r": "right", "both": "both", "lr": "both"}
+
+
+def side_in_name(name):
+    """left, right or both, if the file name says so as a word of its own. None if it says none, or several."""
+    found = {WORDS[w] for w in re.split(r"[^a-z]+", name.lower()) if w in WORDS}
+    return found.pop() if len(found) == 1 else None
 
 
 def check_settings(s):
@@ -57,11 +70,17 @@ def check_settings(s):
     return out
 
 
-def sweep_wav(s):
+def sweep_wav(s, sides):
+    """Two channels: the sweep in the left, the right or both, one after another."""
     x = add_tail_silence(exponential_sweep(s["f1"], s["f2"], s["duration"], s["fs"], s["amplitude"], s["fadeOutMs"]), s["fs"], s["tailS"])
+    parts = [np.column_stack([x * (side != "right"), x * (side != "left")]) for side in sides]
     b = io.BytesIO()
-    sf.write(b, x, s["fs"], subtype="PCM_24", format="WAV")
+    sf.write(b, np.concatenate(parts), s["fs"], subtype="PCM_24", format="WAV")
     return b.getvalue()
+
+
+def period(s):
+    return (int(round(s["duration"] * s["fs"])) + int(round(s["tailS"] * s["fs"]))) / s["fs"]
 
 
 class Savis:
@@ -69,19 +88,30 @@ class Savis:
         self.page, self.recordings = os.path.realpath(page), recordings
         self.takes = os.path.join(self.page, "takes")
         self.lock = threading.Lock()
-        self.play = {"id": 0, "phase": "idle", "note": ""}
+        self.play = {"id": 0, "phase": "idle", "note": "", "out": "all", "step": ""}
         self.wav = b""
         self.speaker_seen = -1e9
-        self.recording = {"phase": "waiting", "note": ""}
+        self.recording = {"phase": "waiting", "note": "", "count": 0}
         self.address = ""
         os.makedirs(recordings, exist_ok=True)
-        self.last = os.path.join(recordings, "last-sweep.json")
+        # What was played, newest last, and which files are done: kept, so a restart does not read
+        # an old recording again with the wrong sweep.
+        self.log = os.path.join(recordings, "savis-log.json")
+        self.runs, self.done = [], {}
         try:
-            with open(self.last, encoding="utf-8") as f:
-                self.sweep = check_settings(json.load(f))
-        except (OSError, ValueError, AttributeError):
-            self.sweep = dict(DEFAULTS)
+            with open(self.log, encoding="utf-8") as f:
+                old = json.load(f)
+            self.runs, self.done = [r for r in old["runs"] if check_settings(r["settings"]) and r["out"] in SIDES and "solo" in r and "place" in r], dict(old["done"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        for run in self.runs:
+            run["play"] = None                             # the numbers start again with the server
+        self.sweep = self.runs[-1]["settings"] if self.runs else dict(DEFAULTS)
         self.seen = {}
+
+    def keep(self):
+        with open(self.log, "w", encoding="utf-8") as f:
+            json.dump({"runs": self.runs[-30:], "done": self.done}, f, indent=1)
 
     def state(self):
         return {"savis": True, "address": self.address, "sweep": self.sweep, "play": self.play,
@@ -93,25 +123,39 @@ class Savis:
             with self.lock:
                 if self.play["phase"] in ("asked", "countdown", "playing"):
                     self.play = {**self.play, "phase": "stopped"}
+                    self.unplayed()
             return
         s = check_settings(body.get("settings") or {})
+        out, place, solo = body.get("out"), str(body.get("place") or "")[:40], body.get("solo") is True
+        if out not in SIDES:
+            raise ValueError("choose left, right, both, or all three")
         if not self.state()["speaker"]:
             raise ValueError("the loudspeaker page is not ready on the laptop. Open it and press Ready to play")
-        wav = sweep_wav(s)
+        wav = sweep_wav(s, SIDES[out])
         with self.lock:
             if self.play["phase"] in ("asked", "countdown", "playing"):
                 raise ValueError("a sweep is already playing")
             self.wav, self.sweep = wav, s
-            self.play = {"id": self.play["id"] + 1, "phase": "asked", "note": ""}
-            self.recording = {"phase": "waiting", "note": ""}
-        with open(self.last, "w", encoding="utf-8") as f:
-            json.dump(s, f)
+            self.play = {"id": self.play["id"] + 1, "phase": "asked", "note": "", "out": out, "step": "",
+                         "steps": SIDES[out], "period": period(s)}
+            self.recording = {**self.recording, "phase": "waiting", "note": ""}
+            self.runs.append({"settings": s, "out": out, "place": place, "solo": solo, "play": self.play["id"]})
+            self.keep()
+
+    def unplayed(self):
+        """A sweep that was cut short is not what the next recording holds."""
+        if self.runs and self.runs[-1].get("play") == self.play["id"]:
+            self.runs.pop()
+            self.keep()
 
     def heard(self, body):
         with self.lock:
             if body.get("id") == self.play["id"] and body.get("phase") in ("countdown", "playing", "done", "stopped", "failed"):
                 if self.play["phase"] != "stopped":
-                    self.play = {**self.play, "phase": body["phase"], "note": str(body.get("note", ""))[:200]}
+                    self.play = {**self.play, "phase": body["phase"], "note": str(body.get("note", ""))[:200],
+                                 "step": body.get("step") if body.get("step") in SIDES else ""}
+                    if body["phase"] in ("stopped", "failed"):
+                        self.unplayed()
 
     # -- recordings
 
@@ -123,32 +167,58 @@ class Savis:
             path = os.path.join(self.recordings, n)
             st = os.stat(path)
             mark = (st.st_size, st.st_mtime)
-            old = self.seen.get(n)
-            if old != mark:
+            if self.done.get(n) == list(mark):
+                continue
+            if self.seen.get(n) != mark:
                 self.seen[n] = mark                       # new, or still being written: look again next time
-            elif not self.seen.get(n + "/done") == mark:
-                self.seen[n + "/done"] = mark
-                self.convert(path)
+                continue
+            self.convert(path)
+            self.done[n] = list(mark)
+            with self.lock:
+                self.keep()
+
+    def pieces(self, name, x, fs):
+        """The impulse response for each loudspeaker in this recording, and what is known about it."""
+        said = side_in_name(name)
+        if "_IR" in name:
+            return {said or "left": x}, None, {"set": "IR " + " ".join(w for w in re.split(r"[^A-Za-z0-9]+", name) if w.lower() not in WORDS), "sideKnown": bool(said)}
+        if not self.runs:
+            raise ValueError("SAViS has not played a sweep yet, so it does not know what to look for")
+        run = self.runs[-1]
+        # Several single sweeps, then several files: the file name can say which loudspeaker it is.
+        if said and not run["solo"] and run["out"] not in (said, "all"):
+            run = next((r for r in reversed(self.runs) if r["out"] == said), run)
+        s, sides = run["settings"], SIDES[run["out"]]
+        band = (s["f1"], s["f2"])
+        ir = deconvolve(x, inverse_filter(s["f1"], s["f2"], s["duration"], fs, s["fadeOutMs"]))
+        check_is_sweep(ir, fs, band)
+        about = {"set": run["place"] or name, "sideKnown": True, "solo": run["solo"]}
+        if run["solo"]:
+            return {"left": ir}, band, about
+        return (split_sweeps(ir, fs, period(s), sides, band) if len(sides) > 1 else {sides[0]: ir}), band, about
 
     def convert(self, path):
         name = os.path.splitext(os.path.basename(path))[0]
-        self.recording = {"phase": "working", "note": name}
+        count = self.recording["count"]
+        self.recording = {"phase": "working", "note": name, "count": count}
         print(f"Recording: {name} ...", flush=True)
         try:
             x, fs = read_wav(path)
-            band = None
-            if "_IR" not in name:
-                s = self.sweep
-                x = deconvolve(x, inverse_filter(s["f1"], s["f2"], s["duration"], fs, s["fadeOutMs"]))
-                band = (s["f1"], s["f2"])
-            take = make_take(name, x, fs, sweep_band=band)
-            write_take(take, name, self.takes)
-            note = f"{name}: {len(take['arrivals']) - 1} arrivals"
-            if take["direct"]["coherence"] < 0.9:
-                note += ". The direct sound has no clear direction: check the channel order"
-            self.recording = {"phase": "done", "note": note}
+            pieces, band, about = self.pieces(name, x, fs)
+            notes, takes = [], []
+            for side, ir in pieces.items():
+                if ir is None:
+                    notes.append(f"{side}: nothing heard")
+                    continue
+                take = make_take(name, ir, fs, sweep_band=band, speaker=side, **about)
+                takes.append((take, name if len(pieces) == 1 else f"{name} {side}"))
+                weak = take["direct"]["coherence"] < 0.9 and side != "both"      # two loudspeakers at once have no single direction
+                notes.append(f"{side}: {len(take['arrivals']) - 1} arrivals" + (", but no clear direction: check the channel order" if weak else ""))
+            for take, file in reversed(takes):                                   # all worked, so now they are written
+                write_take(take, file, self.takes)
+            self.recording = {"phase": "done", "note": f"{name}. " + "; ".join(notes), "count": count + 1}
         except Exception as e:                            # a bad file must not stop the server
-            self.recording = {"phase": "failed", "note": f"{name}: {e}"}
+            self.recording = {"phase": "failed", "note": f"{name}: {e}", "count": count}
         print(f"  {self.recording['note']}", flush=True)
 
     def watch(self):

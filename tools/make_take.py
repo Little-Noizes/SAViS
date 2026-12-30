@@ -29,6 +29,7 @@ import datetime
 
 import numpy as np
 import soundfile as sf
+from scipy.ndimage import maximum_filter1d
 from scipy.signal import butter, fftconvolve, find_peaks, sosfiltfilt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -124,8 +125,49 @@ def deconvolve(rec, inv):
     return np.column_stack([fftconvolve(rec[:, k], inv) for k in range(rec.shape[1])])
 
 
-def make_take(name, ir, fs, t_end_ms=200.0, sweep_band=None):
-    return {"format": "savis-take", "version": 1, "kind": "measured", "name": name,
+def loudness(ir, fs, sweep_band=None):
+    """Energy of W in 1 ms blocks, in the band that is used."""
+    lo, hi = sweep_band or LAYER_BAND
+    w = bandpass(ir[:, 0], fs, (max(lo, LAYER_BAND[0]), min(hi, LAYER_BAND[1], 0.45 * fs)))
+    n = fs // 1000
+    return (w[:len(w) // n * n].reshape(-1, n) ** 2).sum(1)
+
+
+def check_is_sweep(ir, fs, sweep_band=None):
+    """Taking out the right sweep leaves one short event. The wrong sweep, or none, leaves a smear.
+    The limit is low enough for an echoing room, so a sweep with nearly the same settings can still pass."""
+    e = loudness(ir, fs, sweep_band)
+    i = int(np.argmax(e))
+    near = e[max(0, i - 1000):i + 1000]
+    if not e[i] > 0 or 10 * np.log10(e[i] / near.mean()) < 18:
+        raise ValueError("this does not sound like the last sweep SAViS played. Play the sweep from SAViS while Reaper records, then save that recording")
+
+
+def split_sweeps(ir, fs, period_s, sides, sweep_band=None):
+    """One recording of several sweeps, one after another: the piece that belongs to each.
+    They are period_s apart. Finds the start that puts an event in every place. Returns {side: piece or None}."""
+    e = loudness(ir, fs, sweep_band)
+    floor, step, n = max(float(np.median(e)), e.max() * 1e-9), period_s * 1000, len(sides)
+    pad = int(np.ceil(step)) * (n - 1)                         # so a recording that starts late or stops early still lines up
+    x = np.pad(np.maximum(e, floor), (pad, pad), constant_values=floor)
+    wide = np.log(maximum_filter1d(x, 31))                     # +/- 15 ms: the loudspeakers are not equally far away
+    places = [int(round(k * step)) for k in range(n)]
+    score = sum(wide[k:len(x) - places[-1] + k] for k in places)
+    t = int(np.argmax(score))
+    heard = [x[max(0, t + k - 20):t + k + 21].max() > max(100 * floor, 1e-4 * e.max()) for k in places]
+    if not heard[0] or not heard[-1]:
+        raise ValueError(f"only {sum(heard)} of the {n} sweeps could be heard. Start recording before the first and stop after the last, "
+                         "and check that both loudspeakers are on")
+    out = {}
+    for side, k, ok in zip(sides, places, heard):
+        a = int((t + k - pad - 60) * fs / 1000)
+        out[side] = ir[max(0, a):a + int(0.6 * fs)] if ok else None
+    return out
+
+
+def make_take(name, ir, fs, t_end_ms=200.0, sweep_band=None, **about):
+    """about: which loudspeaker ('left', 'right', 'both'), and the set of recordings it belongs to."""
+    return {"format": "savis-take", "version": 1, "kind": "measured", "name": name, **about,
             "made": datetime.datetime.now().isoformat(timespec="seconds"), **analyse(ir, fs, t_end_ms, sweep_band=sweep_band)}
 
 
@@ -151,6 +193,7 @@ def main():
     ap.add_argument("wav", help="ambisonic impulse response, or sweep recording with --inverse (ACN, SN3D)")
     ap.add_argument("--inverse", help="ESGE inverse filter, if the file is a recording of the sweep")
     ap.add_argument("--name", help="name shown on the page (default: the file name)")
+    ap.add_argument("--speaker", choices=("left", "right", "both"), default="left", help="which loudspeaker was playing (default: left)")
     ap.add_argument("--t-end", type=float, default=200.0, help="milliseconds after the direct sound to keep")
     args = ap.parse_args()
     name = args.name or os.path.splitext(os.path.basename(args.wav))[0]
@@ -161,7 +204,7 @@ def main():
             if fi != fs:
                 raise ValueError(f"sample rates differ: recording {fs} Hz, inverse filter {fi} Hz")
             ir = deconvolve(ir, inv[:, 0])
-        take = make_take(name, ir, fs, args.t_end)
+        take = make_take(name, ir, fs, args.t_end, speaker=args.speaker, set=name)
     except ValueError as e:
         raise SystemExit(f"{os.path.basename(args.wav)}: {e}.")
     out = write_take(take, name)
