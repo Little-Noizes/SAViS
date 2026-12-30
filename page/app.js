@@ -9,6 +9,8 @@
  *              sound (hedgehog.js)
  *   view     : the hedgehog. Both hands pinched and pulled apart = bigger. Until something is
  *              measured there are no spikes, unless the estimate is asked for, and that is grey
+ *   back     : SAViS was closed and started again, or the headset was recentred: finding the same
+ *              place, so that the points need not be touched again (see "the same place again")
  *   sweep    : the sweep's settings, which loudspeaker, and play it from the laptop
  *
  * Touching a point uses the method that worked on the headset with ESpheraVision: right index
@@ -20,11 +22,11 @@
  */
 import * as THREE from './vendor/three/three.module.min.js';
 import { stablePoint, panelTarget, panelStep, angleSeen } from './geometry.js';
-import { surfaceFromPlane, usablePlane, scanChanged, describeSurfaces, boxRoom, flatBasis, surfaceCorners } from './room.js';
+import { surfaceFromPlane, usablePlane, scanChanged, describeSurfaces, boxRoom, flatBasis, surfaceCorners, sameRoom } from './room.js';
 import { micFrame, solveFacing, heightMiss, inOrder, toWorld, modelTake, traceArrivals, spikeLength, resized, bodyShape, madeUpRoom, SPEED, SIZE_MIN, SIZE_MAX } from './hedgehog.js';
 import { DEFAULTS, ROWS, OUTS, change, advice, totalSeconds } from './sweep.js';
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const query = new URLSearchParams(location.search);
 const num = (k, d) => { const v = parseFloat(query.get(k)); return Number.isFinite(v) ? v : d; };
 const SIM = query.has('sim');
@@ -54,6 +56,7 @@ let points = {}, solo = false, place = '', reg = null, take = null, takes = [], 
 let size = Math.min(SIZE_MAX, Math.max(SIZE_MIN, num('size', 0.6))), viewMode = 0, pinch = null, replay = null;
 let lastFrame = 0, lastRead = -1e9, scanT0 = 0, canCapture = false, captureAsked = false, planesGiven = false;
 let settings = { ...DEFAULTS }, server = null, lastCount = null, settingsTouched = false, out = 'all';
+let closing = false, resume = null, hushUntil = 0;       // closing: 'Close SAViS?' is showing. resume: the step to go back to
 const GREY = 0xa9b4bf;                    // the estimate: never in the measured colours
 const SIDES = ['left', 'right', 'both'];
 const TOUCH = ['mic', 'left', 'right'];
@@ -139,17 +142,22 @@ function probePoint() {
 const usingHands = () => !inputs.some((i) => i && !i.isHand);
 const gap = () => gripPoint(0).distanceTo(gripPoint(1));
 
+// While the headset's own menu is open the pinches are for the menu, and so is the one that shuts it.
+const listening = () => { const x = renderer.xr.getSession(); return !!x && (!x.visibilityState || x.visibilityState === 'visible') && performance.now() > hushUntil; };
+function dropPinches() { pressed.fill(null); pinch = null; probeBuf.length = 0; panelDirty = true; }
+
 function onDown(i) {
+  if (!listening()) return;
   pressed[i] = { button: hover[i], still: stablePoint(probeBuf, performance.now(), { window: stillWindow() }) };
-  if (state === 'view' && pressed[0] && pressed[1] && !pressed[0].button && !pressed[1].button) pinch = { gap: Math.max(0.02, gap()), size };
+  if (state === 'view' && !closing && pressed[0] && pressed[1] && !pressed[0].button && !pressed[1].button) pinch = { gap: Math.max(0.02, gap()), size };
 }
 function release(i) { if (pinch) { pinch = null; panelDirty = true; } }
 function onUp(i) {
   const p = pressed[i]; pressed[i] = null;
   const wasPinch = !!pinch; release(i);
   if (!p || wasPinch) return;
-  if (p.button) { if (hover[i] && hover[i].id === p.button.id) p.button.act(); return; }
-  if (TOUCH.includes(state) && !(inputs[i] && inputs[i].hand === 'right' && inputs[i].isHand)) touch(p.still);
+  if (p.button) { if (hover[i] && hover[i].id === p.button.id) { p.button.act(); panelDirty = true; } return; }
+  if (!closing && TOUCH.includes(state) && !(inputs[i] && inputs[i].hand === 'right' && inputs[i].isHand)) touch(p.still);
 }
 
 // Three frames when the headset draws slowly, 150 ms otherwise (found on ESpheraVision's tests).
@@ -164,6 +172,7 @@ function touch(s) {
   if (state !== 'mic' && Math.hypot(s.p[0] - points.mic[0], s.p[2] - points.mic[2]) < 0.3) { say('Too close to the mic', false); tone(false); return; }
   if (state === 'right' && Math.hypot(...s.p.map((v, i) => v - points.left[i])) < 0.2) { say('That is the left loudspeaker again', false); tone(false); return; }
   points[state] = s.p; tone(true);
+  if (state === 'mic') markPlace();
   say({ mic: 'Mic taken', left: solo ? 'Loudspeaker taken' : 'Left loudspeaker taken', right: 'Right loudspeaker taken' }[state]);
   if (!ready()) { go(state === 'mic' ? 'left' : 'right'); return; }
   rebuild(); go('view'); if (reg) startReplay();
@@ -244,7 +253,10 @@ async function pollServer() {
         if (takes.length && fits(takes[0].data)) {             // newest first: the one just made
           const busy = ['asked', 'countdown', 'playing'].includes(server.play.phase);
           current = takes[0].data.set; side = takes[0].data.speaker; estimate = false;
-          if (ready()) { rebuild(); say('New recording'); if (!busy) { go('view'); startReplay(); } }
+          if (ready()) {
+            rebuild(); say('New recording');
+            if (state === 'idle' || state === 'back') resume = 'view'; else if (!busy) { go('view'); startReplay(); }
+          }
         }
       }
     }
@@ -429,8 +441,16 @@ function drawPanel() {
     if (on) buttons.push({ id, x, y, w, h, act });
   };
   g.fillStyle = '#ffb877'; g.font = `600 30px ${F}`; g.fillText('SAViS', 40, 30);
-  g.fillStyle = '#7f8c99'; g.textAlign = 'right'; g.fillText(`v${VERSION}`, W - 40, 30); g.textAlign = 'left';
-  if (flash) { g.fillStyle = flash.ok ? '#1f8f55' : '#a8324a'; round(g, 24, 14, W - 48, 58, 22); g.fill(); g.fillStyle = '#fff'; g.font = `700 36px ${F}`; g.textAlign = 'center'; g.fillText(flash.text, W / 2, 24); g.textAlign = 'left'; }
+  g.fillStyle = '#7f8c99'; g.fillText(`v${VERSION}`, 150, 30);
+  if (flash) { g.fillStyle = flash.ok ? '#1f8f55' : '#a8324a'; round(g, 24, 14, W - 248, 58, 22); g.fill(); g.fillStyle = '#fff'; g.font = `700 36px ${F}`; g.textAlign = 'center'; g.fillText(flash.text, W / 2 - 100, 24, W - 280); g.textAlign = 'left'; }
+  if (closing) {
+    title('Close SAViS?');
+    text(points.mic ? 'What you touched and measured is kept. Then press Carry on in the browser.' : 'Press Start in the browser to open it again.', 180);
+    button('stay', 'Keep going', 40, 420, 460, 120, () => { closing = false; }, true, true);
+    button('close-yes', 'Yes, close', 524, 420, 460, 120, () => { closing = false; renderer.xr.getSession().end(); });
+    panelTex.needsUpdate = true; return;
+  }
+  if (!SIM) button('close', 'Close', W - 210, 14, 186, 62, () => { closing = true; });
   const confirm = usingHands() ? 'One quick pinch with your LEFT hand.' : 'Pull the LEFT trigger once.';
   const tip = usingHands() ? 'RIGHT index finger' : 'front of the RIGHT controller';
 
@@ -440,6 +460,7 @@ function drawPanel() {
     button('scan', 'Scan the room', 40, 420, 460, 120, askCapture, true, true);
     button('noscan', 'Carry on without', 524, 420, 460, 120, () => { say('No scan: made-up walls', false); go('how'); });
   }
+  if (state === 'back') { title('Finding the same place'); text('Look around the room, and at the mic, for a few seconds.', 180); }
   if (state === 'how') {
     title('Which loudspeakers?'); text('You touch them one at a time. The sweep can then play from the left one, the right one, or both.', 180);
     button('two', 'Left and right', 40, 420, 460, 120, () => { solo = false; go('mic'); }, true, true);
@@ -523,6 +544,7 @@ function drawPanel() {
 // keep: the headset lost its place, but nothing in the room moved, so what was measured still counts.
 function newPoints(keep = false) {
   points = {}; reg = null; take = null; matches = []; replay = null; hog = null; clear(world);
+  forgetPlace();
   if (!keep) { place = `p${Date.now().toString(36)}`; current = place; estimate = false; side = 'left'; }
   go(keep ? 'mic' : 'how');
 }
@@ -542,7 +564,7 @@ function buttonAt(origin, dir) {
 function updateHover() {
   for (let i = 0; i < 2; i++) {
     let hit = null;
-    if (inputs[i] && controllers[i].visible && buttons.length && !pinch) hit = buttonAt(controllers[i].getWorldPosition(TMP).clone(), new THREE.Vector3(0, 0, -1).applyQuaternion(controllers[i].getWorldQuaternion(Q)));
+    if (inputs[i] && controllers[i].visible && buttons.length && !pinch && listening()) hit = buttonAt(controllers[i].getWorldPosition(TMP).clone(), new THREE.Vector3(0, 0, -1).applyQuaternion(controllers[i].getWorldQuaternion(Q)));
     beams[i].visible = !!hit; if (hit) beams[i].scale.z = hit.at;
     const b = hit && hit.button;
     if ((b && b.id) !== (hover[i] && hover[i].id)) panelDirty = true;
@@ -554,7 +576,7 @@ function updateHover() {
 function placePanel(dt) {
   const cam = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera;
   const p = cam.getWorldPosition(new THREE.Vector3()), d = cam.getWorldDirection(new THREE.Vector3()), head = A(p);
-  const menu = state === 'view' || state === 'sweep' || state === 'scanAsk' || state === 'how';
+  const menu = state === 'view' || state === 'sweep' || state === 'scanAsk' || state === 'how' || closing;
   const t = panelTarget(head, A(d), { upDeg: menu ? -20 : 16, dist: 0.7, lastHeading: heading }); heading = t.heading;
   if (!panelPlaced) { panel.position.set(...t.p); panelPlaced = true; }
   const at = A(panel.position), off = angleSeen(head, at, t.p), dist = p.distanceTo(panel.position);
@@ -595,14 +617,66 @@ function askCapture() {
   renderer.xr.getSession().initiateRoomCapture().catch(() => { say('The headset did not scan', false); go('how'); });
 }
 
+/* ------------------------------------------------------------ the same place again
+
+   The headset counts metres from an origin that can move when SAViS is closed and started again, or
+   when the view is recentred. So an anchor, a spot the headset itself keeps track of, is put at the
+   mic when it is touched. Where it turns up later says how the origin moved, and the points are
+   moved to match. With no anchor after a restart, a room scan that lies exactly where it did shows
+   that the origin has not moved. With neither, the points are asked for again: never guessed. */
+
+let anchor = null, anchor0 = null, handle = null, anchorTurn = 0, wantAnchor = false, finding = null;
+
+function markPlace() { forgetPlace(); wantAnchor = true; }
+function forgetPlace() {
+  anchorTurn++; wantAnchor = false; finding = null;
+  const x = renderer.xr.getSession(), old = handle;
+  if (anchor) { try { anchor.delete(); } catch (e) { /* its session is over */ } }
+  if (old && x && x.deletePersistentAnchor) x.deletePersistentAnchor(old).catch(() => {});   // the headset keeps only a few
+  anchor = null; anchor0 = null; handle = null;
+}
+function findPlace(why, room = null) { finding = { t0: performance.now(), why, room, placed: false }; pinch = null; go('back'); }
+
+function placeStep(frame, now) {
+  if (!frame) return;
+  const ref = renderer.xr.getReferenceSpace();
+  if (wantAnchor && points.mic && frame.createAnchor) {
+    wantAnchor = false; const turn = anchorTurn, [x, y, z] = points.mic;
+    frame.createAnchor(new XRRigidTransform({ x, y, z }), ref).then((a) => {
+      if (turn !== anchorTurn) { a.delete(); return null; }
+      anchor = a;
+      return a.requestPersistentHandle ? a.requestPersistentHandle().then((h) => { if (turn === anchorTurn) handle = h; }) : null;
+    }).catch((e) => console.warn(`No anchor: ${e.message}`));
+  }
+  const pose = anchor ? frame.getPose(anchor.anchorSpace, ref) : null, at = pose && new THREE.Matrix4().fromArray(pose.transform.matrix);
+  if (!finding) { if (at && !anchor0) anchor0 = at; return; }
+  const since = now - finding.t0;
+  if (at && anchor0 && since > 500) {
+    const moved = at.clone().multiply(anchor0.clone().invert()), to = V(points.mic).applyMatrix4(moved);
+    if (!finding.placed || to.distanceTo(V(points.mic)) > 0.01) {
+      for (const k of Object.keys(points)) points[k] = A(V(points[k]).applyMatrix4(moved));
+      anchor0 = at; found();
+    }
+  } else if (!finding.placed && since > 2000 && finding.room && scanned.length && sameRoom(finding.room, scanned)) { const f = finding; markPlace(); finding = f; found(); }
+  const hopeless = !finding.room && !handle && !(anchor && anchor0);
+  if (!finding.placed && (hopeless || since > 8000)) {
+    const why = finding.why; newPoints(true);
+    message = `${why} The headset could not find the same place, so take the points again. Your recordings are kept.`; tone(false);
+  } else if (finding.placed && since > finding.placed + 3000) finding = null;      // it can settle a little after it is found
+}
+function found() {
+  if (ready()) rebuild();
+  if (!finding.placed) { finding.placed = performance.now() - finding.t0; go(resume || 'view'); resume = null; say('Same place found'); tone(true); }
+}
+
 /* ------------------------------------------------------------ frames */
 
 function frame(time, xrFrame) {
   try {
     const now = performance.now(), dt = Math.min(0.1, (now - lastFrame) / 1000 || 0.016); lastFrame = now;
     if (renderer.xr.isPresenting) {
-      readRoom(xrFrame, now); scanStep(now);
-      const touching = TOUCH.includes(state), p = touching ? probePoint() : null;
+      readRoom(xrFrame, now); scanStep(now); placeStep(xrFrame, now);
+      const touching = TOUCH.includes(state), p = touching && !closing && listening() ? probePoint() : null;
       probeDot.visible = !!p;
       if (p) {
         probeDot.position.copy(p); probeBuf.push({ t: now, p: A(p) });
@@ -617,6 +691,7 @@ function frame(time, xrFrame) {
         panelDirty = true;
       }
     }
+    world.visible = !(finding && !finding.placed);              // not drawn while it might be in the wrong place
     if (hog) hog.scale.setScalar(size);
     stepReplay(now);
     if (flash && now > flash.until) { flash = null; panelDirty = true; }
@@ -630,15 +705,35 @@ async function start() {
     init();
     if (BEEP && !audio) audio = new AudioContext();
     await loadTakes();
-    const session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking', 'plane-detection'] });
+    const session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking', 'plane-detection', 'anchors'] });
     renderer.xr.setReferenceSpaceType('local-floor');
     await renderer.xr.setSession(session);
     planesGiven = session.enabledFeatures ? Array.from(session.enabledFeatures).includes('plane-detection') : true;
     canCapture = typeof session.initiateRoomCapture === 'function';
-    captureAsked = false; scanned = []; panelPlaced = false; scanT0 = performance.now(); newPoints(); go('scan');
-    // The headset found itself again somewhere else: the points no longer mean anything.
-    renderer.xr.getReferenceSpace().addEventListener('reset', () => { const chosen = ready(); newPoints(chosen); message = `The headset lost its place. Take the points again.${chosen ? ' Your recordings are kept.' : ''}`; });
-    session.addEventListener('end', () => { renderer.setAnimationLoop(null); state = 'idle'; pressed.fill(null); pinch = null; status('See-through ended. Press Start to go again.'); });
+    renderer.domElement.style.display = '';
+    const room = finding && !finding.placed && finding.room ? finding.room : scanned, again = !!points.mic && resume && resume !== 'mic';
+    captureAsked = false; closing = false; hushUntil = 0; scanned = []; panelPlaced = false; scanT0 = performance.now(); dropPinches();
+    if (again) {
+      findPlace('SAViS was closed.', room.length ? room : null);
+      if (handle && session.restorePersistentAnchor) { const turn = anchorTurn; session.restorePersistentAnchor(handle).then((a) => { if (turn === anchorTurn) anchor = a; }).catch((e) => console.warn(`Anchor not found: ${e.message}`)); }
+    } else {
+      newPoints(); go('scan');
+      for (const old of session.persistentAnchors || []) session.deletePersistentAnchor(old).catch(() => {});   // left by a page that was shut
+    }
+    renderer.xr.getReferenceSpace().addEventListener('reset', () => {
+      if (!points.mic) return;
+      if (state !== 'back') resume = state;
+      findPlace('The view was recentred.', finding && !finding.placed ? finding.room : null);
+    });
+    session.addEventListener('visibilitychange', () => { dropPinches(); if (session.visibilityState === 'visible') hushUntil = performance.now() + 600; });
+    session.addEventListener('end', () => {
+      renderer.setAnimationLoop(null);
+      if (state !== 'back') resume = state;
+      renderer.domElement.style.display = 'none';          // it lies over the page, and Start is under it
+      state = 'idle'; dropPinches(); closing = false; anchor = null; wantAnchor = false;
+      $('start').textContent = points.mic ? 'Carry on' : 'Start see-through';
+      status(points.mic ? 'SAViS is closed. Your points and recordings are kept while this page stays open. Start the headset\u2019s video now if you want one, then press Carry on.' : 'SAViS is closed. Press Start to go again.');
+    });
     renderer.setAnimationLoop(frame);
     status('Running in the headset.');
   } catch (e) { fail(e); }
@@ -669,7 +764,7 @@ async function preview() {
 window.__savis = {
   get state() { return state; }, get size() { return size; }, get matches() { return matches; }, get take() { return take; }, get reg() { return reg; },
   get message() { return message; }, get settings() { return settings; }, get server() { return server; }, get scanned() { return scanned.length; }, get viewMode() { return viewMode; },
-  get replaying() { return !!replay; }, get points() { return points; }, get side() { return side; }, get out() { return out; }, get flash() { return flash && flash.text; },
+  get replaying() { return !!replay; }, get points() { return points; }, get hover() { return hover.map((b) => b && b.id); }, get closing() { return closing; }, get handle() { return handle; }, get side() { return side; }, get out() { return out; }, get flash() { return flash && flash.text; },
   // where a button is in the world, so a test can point a hand at it
   button(id) { const b = buttons.find((x) => x.id === id); if (!b) return null; panel.updateMatrixWorld(true); return A(panel.localToWorld(new THREE.Vector3(((b.x + b.w / 2) / 1024 - 0.5) * 0.46, (0.5 - (b.y + b.h / 2) / 900) * 0.46 * 900 / 1024, 0))); },
 };

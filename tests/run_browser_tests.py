@@ -75,6 +75,7 @@ def recording(s, wav):
 
 
 
+FRAMES = """() => new Promise((r) => { const s = xrDevice.activeSession; let n = 3; const f = () => (n-- ? s.requestAnimationFrame(f) : r()); s ? f() : r(); setTimeout(r, 3000); })"""
 ROOM_JS = """() => {
   xrDevice.installSEM(class { constructor() { this.trackedPlanes = new Set(); this.trackedMeshes = new Set(); this.environmentCanvas = document.createElement('canvas'); } render() {} });
   const h = Math.SQRT1_2, add = (label, pos, quat, hx, hz) => {
@@ -140,8 +141,9 @@ def main():
         pg.click("#start")
 
         def pinch(hand, ms=120):
-            ev(f"xrDevice.hands.{hand}.updatePinchValue(1)"); pg.wait_for_timeout(ms)
-            ev(f"xrDevice.hands.{hand}.updatePinchValue(0)"); pg.wait_for_timeout(ms)
+            for v in (1, 0):
+                ev(f"xrDevice.hands.{hand}.updatePinchValue({v})"); pg.wait_for_timeout(ms)
+                ev(FRAMES)                                      # this machine can draw slower than a quick pinch
 
         def finger_to(target):
             """Puts the right index fingertip on a point: moves the hand by what is missing, twice."""
@@ -158,6 +160,15 @@ def main():
         def press(button, hand="right"):
             """Points a hand at a button on the panel and pinches."""
             until(f"__savis.button('{button}') !== null")
+            for _ in range(4):                                  # the panel may still be on its way to where it stays
+                aim(button, hand)
+                if button in ev("__savis.hover"):
+                    break
+            else:
+                print("    not under the hand:", button, ev("[__savis.state, __savis.hover, __savis.message]"))
+            pinch(hand)
+
+        def aim(button, hand):
             x, y, z = ev(f"__savis.button('{button}')")
             hx, hy, hz = 0.35, 1.1, 1.2
             d = np.array([x - hx, y - hy, z - hz])
@@ -166,7 +177,6 @@ def main():
             q /= np.linalg.norm(q)
             ev(f"xrDevice.hands.{hand}.position.set({hx},{hy},{hz}); xrDevice.hands.{hand}.quaternion.set({q[0]},{q[1]},{q[2]},{q[3]})")
             pg.wait_for_timeout(250)
-            pinch(hand)
 
         print("Points")
         until("__savis.state === 'how'")
@@ -292,6 +302,46 @@ def main():
         ok(ev("__savis.state") == "view" and ev("__savis.take") is None, "new points: an old recording does not show by itself")
         press("take")
         ok(ev("__savis.take.kind") == "measured", "Saved brings it back")
+        print("Close and carry on")
+        def near(want):
+            got = ev("['mic','left','right'].map((k) => __savis.points[k])")
+            return max(np.linalg.norm(np.subtract(a, b)) for a, b in zip(got, want)) < 0.005
+        def close():
+            press("close"); press("close-yes"); until("__savis.state === 'idle'")
+        def carry_on():
+            pg.wait_for_timeout(200); pg.click("#start")
+        ev("xrDevice.updateVisibilityState('visible-blurred')"); pg.wait_for_timeout(200)
+        pinch("left"); pinch("right"); size = ev("__savis.size")
+        ev("xrDevice.updateVisibilityState('visible')"); pg.wait_for_timeout(800)
+        ok(ev("__savis.state") == "view" and ev("__savis.size") == size and near((MIC_TOP, SPK, RIGHT)), "the headset's menu, opened and shut, changes nothing")
+        press("close"); ok(ev("__savis.closing") and ev("__savis.state") == "view", "Close asks first")
+        pg.wait_for_timeout(200); pg.screenshot(path=os.path.join(shots, "7-close.png"))
+        press("stay"); ok(not ev("__savis.closing") and ev("__savis.state") == "view", "Keep going")
+        until("__savis.handle")
+        close(); ok("Carry on" == pg.inner_text("#start"), "closed from inside, and says how to carry on", pg.inner_text("#status"))
+        # the origin moved meanwhile: the anchor turns up 30 degrees round and half a metre away
+        ev("""() => { const k = Object.keys(localStorage).find((x) => x.includes('persistent-anchors')), all = JSON.parse(localStorage[k]), id = __savis.handle, m = all[id];
+          const c = Math.cos(Math.PI / 6), s = Math.sin(Math.PI / 6); for (let i = 0; i < 16; i += 4) { const x = m[i], z = m[i + 2]; m[i] = c * x + s * z; m[i + 2] = -s * x + c * z; }
+          m[12] += 0.5; m[14] -= 0.3; localStorage[k] = JSON.stringify(all); }""")
+        carry_on(); until("__savis.state === 'view'"); c, s = math.cos(math.pi / 6), math.sin(math.pi / 6)
+        moved = [[c * x + s * z + 0.5, y, -s * x + c * z - 0.3] for x, y, z in (MIC_TOP, SPK, RIGHT)]
+        ok(near(moved) and ev("__savis.take.kind") == "measured", "started again: points and measurement back, moved with the room")
+        # no anchor, but the scan lies where it did
+        until("!__savis.replaying", 20000); ev("window.keep = __savis.handle"); close()
+        ev("Object.keys(localStorage).forEach((k) => localStorage.removeItem(k))")
+        carry_on(); until("__savis.state === 'view'")
+        ok(near(moved), "without an anchor, a scan in the same place is enough")
+        # no anchor, and the scan has moved: the points must be touched again
+        close(); ev("Object.keys(localStorage).forEach((k) => localStorage.removeItem(k)); xrDevice.sem.trackedPlanes.clear()")
+        ev(ROOM_JS.replace("[-0.2,", "[0.2,")); carry_on(); until("__savis.state === 'mic'", 15000)
+        ok("points again" in ev("__savis.message"), "when the place cannot be found it says so, and does not guess", ev("__savis.message"))
+        pg.wait_for_timeout(300); pg.screenshot(path=os.path.join(shots, "8-lost.png"))
+        for at in (MIC_TOP, SPK):
+            finger_to(at); pinch("left")
+        until("__savis.handle"); close(); carry_on(); until("__savis.state === 'right'")
+        ok(np.allclose(ev("__savis.points.left"), SPK, atol=0.005), "closed between two points: carries on at the next one")
+        finger_to(RIGHT); pinch("left")
+        ok(ev("__savis.state") == "view" and ev("__savis.take.kind") == "measured", "and the recording is still there")
         press("points"); until("__savis.state === 'how'"); press("one")
         for at in (MIC_TOP, SPK):
             finger_to(at); pinch("left")

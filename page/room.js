@@ -129,6 +129,12 @@ export function scanChanged(before, after, { dist = 0.03, deg = 2 } = {}) {
   return false;
 }
 
+/** After a restart: does the scan lie exactly where it did? Then the headset's origin has not moved. In any order. */
+export function sameRoom(before, after, { dist = 0.03, deg = 1 } = {}) {
+  const cosMax = Math.cos(deg * Math.PI / 180), walls = before.filter((s) => s.label === 'wall').length;
+  return walls >= 2 && before.every((a) => after.some((b) => a.label === b.label && dot(a.n, b.n) >= cosMax && len(sub(surfaceCentre(a), surfaceCentre(b))) <= dist));
+}
+
 /** The wall taken by touch at registration, as a surface: 2 x halfWidth wide, floor to `top`. */
 export function wallSurface(reg, halfWidth = 2.5, top = 3.0) {
   return {

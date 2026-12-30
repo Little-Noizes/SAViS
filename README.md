@@ -4,7 +4,7 @@ Shows sound on the real room. A microphone on a stand hears where a loudspeaker'
 how strong and how late. A see-through headset draws that at the mic as a hedgehog, with a line to
 the wall, floor or ceiling that sent each reflection.
 
-Version 0.2.0: **a left and a right loudspeaker**, measured one at a time and both at once. Tested in
+Version 0.3.0: **a left and a right loudspeaker**, measured one at a time and both at once. Tested in
 a Quest 3 emulator with simulated recordings. Not yet checked against a real recording in the room it was made in.
 
 ## Try it
@@ -31,8 +31,13 @@ grey and says **Estimate, NOT measured**.
 | See one loudspeaker, or both | Left, Right, Both |
 | Watch the sound cross the room | Slow motion |
 | See spikes, a solid body, or both | Show |
+| Close SAViS, for example to start the headset's video | Close, at the top right at any time, then Yes, close |
 | Choose the sweep and play it | Measure |
 | Show an earlier recording | Saved. Only right if the mic and loudspeakers have not moved |
+
+After closing, press **Carry on** in the browser. The points, the recordings and the step you were at
+come back, as long as the page was not shut. If the headset cannot find the same place, it says so
+and asks for the points again. Pinches are ignored while the headset's own menu is open.
 
 To look without a headset, open the page with `?sim`.
 
@@ -71,7 +76,8 @@ A finished impulse response also works: put `_IR` in its name, and `left` or `ri
 - Two reflections that arrive within about 1 ms of each other merge into one direction.
 - Levels are relative to the direct sound, not calibrated. The band is 200 Hz to 4 kHz.
 - Furniture is ignored.
-- If the headset loses its place, it asks for the points again and keeps the recordings.
+- After a close or a recentre the points are put back with a spatial anchor at the mic, or, without
+  one, only if the room scan lies within 3 cm and 1 degree of where it was. Otherwise it asks for them again.
 
 ## Files
 
