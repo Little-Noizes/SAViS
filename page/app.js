@@ -26,7 +26,7 @@ import { surfaceFromPlane, usablePlane, scanChanged, describeSurfaces, boxRoom, 
 import { micFrame, solveFacing, heightMiss, inOrder, toWorld, modelTake, traceArrivals, spikeLength, resized, bodyShape, madeUpRoom, SPEED, SIZE_MIN, SIZE_MAX } from './hedgehog.js';
 import { DEFAULTS, ROWS, OUTS, change, advice, totalSeconds } from './sweep.js';
 
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 const query = new URLSearchParams(location.search);
 const num = (k, d) => { const v = parseFloat(query.get(k)); return Number.isFinite(v) ? v : d; };
 const SIM = query.has('sim');
@@ -55,7 +55,7 @@ let state = 'idle', message = '', flash = null, panelDirty = true, panelPlaced =
 let points = {}, solo = false, place = '', reg = null, take = null, takes = [], current = null, side = 'left', estimate = false, matches = [], surfaces = [], scanned = [], madeUp = false;
 let size = Math.min(SIZE_MAX, Math.max(SIZE_MIN, num('size', 0.6))), viewMode = 0, pinch = null, replay = null;
 let lastFrame = 0, lastRead = -1e9, scanT0 = 0, canCapture = false, captureAsked = false, planesGiven = false;
-let settings = { ...DEFAULTS }, server = null, lastCount = null, settingsTouched = false, out = 'all';
+let settings = { ...DEFAULTS }, server = null, loadedMark = null, unread = [], settingsTouched = false, out = 'all';
 let closing = false, resume = null, hushUntil = 0;       // closing: 'Close SAViS?' is showing. resume: the step to go back to
 const GREY = 0xa9b4bf;                    // the estimate: never in the measured colours
 const SIDES = ['left', 'right', 'both'];
@@ -226,49 +226,96 @@ function rebuild() {
   draw(mic, at);
 }
 
-async function loadTakes() {
+// Every request has a time limit. Taking the headset off can kill the Wi-Fi under a request, and it
+// then waits for ever. In 0.3.0 one of those stopped all news from the laptop until a page reload.
+const WAIT_MS = 5000;
+async function ask(url, options = {}, ms = WAIT_MS) {
+  const stop = new AbortController(), timer = setTimeout(() => stop.abort(), ms);
+  const off = () => stop.abort(); if (options.signal) options.signal.addEventListener('abort', off);
   try {
-    const list = (await (await fetch('./takes/index.json', { cache: 'no-store' })).json()).takes.slice(0, 30);
-    const got = await Promise.all(list.map(async (t) => {
-      const data = await (await fetch(`./takes/${encodeURIComponent(t.file)}`, { cache: 'no-store' })).json();
-      return data.format === 'savis-take' && data.version === 1 ? { file: t.file, data: { ...data, set: data.set || t.file, speaker: data.speaker || 'left' } } : null;
-    }));
-    takes = got.filter(Boolean);
-  } catch (e) { takes = []; }
+    const r = await fetch(url, { cache: 'no-store', ...options, signal: stop.signal });
+    const text = await r.text(); let data = null;
+    try { data = JSON.parse(text); } catch (e) { /* not ours */ }
+    return { ok: r.ok && data !== null, data };
+  } finally { clearTimeout(timer); }
 }
 
-// The laptop: what the loudspeaker is doing, and whether a recording has become a take.
+// One that cannot be read is named, and does not hide the others. False if it has to be tried again.
+async function loadTakes(signal) {
+  const list = await ask('./takes/index.json', { signal });
+  if (!list.ok || !Array.isArray(list.data.takes)) return false;
+  let again = false; const bad = [], got = [];
+  await Promise.all(list.data.takes.slice(0, 30).map(async (t, i) => {
+    try {
+      const r = await ask(`./takes/${encodeURIComponent(t.file)}`, { signal }), d = r.data;
+      if (r.ok && d.format === 'savis-take' && d.version === 1) got[i] = { file: t.file, data: { ...d, set: d.set || t.file, speaker: d.speaker || 'left' } };
+      else bad.push(t.name);
+    } catch (e) { again = true; }
+  }));
+  if (again) return false;
+  takes = got.filter(Boolean); unread = bad; panelDirty = true;
+  return true;
+}
+
+// The laptop: what the loudspeaker is doing, and whether there are takes this page has not loaded.
+// The frames start the next round as well as the timer, and give up on a round that is stuck.
+let talk = null, lastRound = -1e9, lastHeard = -1e9, pollTimer = 0;
+function keepPolling(now) { if (now - lastRound > (talk ? WAIT_MS + 1000 : 1500)) pollServer(); }
 async function pollServer() {
+  if (talk) talk.abort();
+  const mine = talk = new AbortController(); lastRound = performance.now(); clearTimeout(pollTimer);
   try {
-    const r = await fetch('/state', { cache: 'no-store' });
-    const s = r.ok && (r.headers.get('Content-Type') || '').includes('json') ? await r.json() : null;
-    const first = lastCount === null;
-    server = s && s.savis ? s : null;
-    if (server && !settingsTouched && first) settings = { ...server.sweep };
-    if (server && server.recording.count !== lastCount) {
-      const fresh = !first && server.recording.phase === 'done';
-      lastCount = server.recording.count;
-      if (fresh) {
-        await loadTakes();
-        if (takes.length && fits(takes[0].data)) {             // newest first: the one just made
-          const busy = ['asked', 'countdown', 'playing'].includes(server.play.phase);
-          current = takes[0].data.set; side = takes[0].data.speaker; estimate = false;
-          if (ready()) {
-            rebuild(); say('New recording');
-            if (state === 'idle' || state === 'back') resume = 'view'; else if (!busy) { go('view'); startReplay(); }
-          }
-        }
+    const r = await ask('/state', { signal: mine.signal });
+    if (mine !== talk) return;
+    const s = r.ok && r.data.savis ? r.data : null, was = server;
+    server = s;
+    if (s) {
+      lastHeard = performance.now();
+      if (!settingsTouched && !was) settings = { ...s.sweep };
+      if (!was || was.recording.phase !== s.recording.phase || was.recording.note !== s.recording.note) panelDirty = true;
+      if (s.takes !== loadedMark) {
+        lastRound = performance.now() + 15000;                      // thirty takes can need more than one round
+        const before = loadedMark === null ? null : new Set(takes.map((t) => `${t.file} ${t.data.made}`));
+        if (!s.takes) { takes = []; loadedMark = s.takes; }         // no list on the laptop yet
+        else if (await loadTakes(mine.signal) && mine === talk) { loadedMark = s.takes; if (before) showNew(before); }
       }
     }
-  } catch (e) { server = null; }
-  if (state === 'sweep') panelDirty = true;
-  setTimeout(pollServer, 700);
+  } catch (e) { if (mine === talk && performance.now() - lastHeard > 4000) server = null; }
+  if (mine !== talk) return;
+  talk = null; lastRound = performance.now();
+  if (state === 'sweep' || state === 'view') panelDirty = true;
+  pollTimer = setTimeout(pollServer, 700);
+}
+
+// A take that was not there before is shown at once, if it goes with the points.
+function showNew(before) {
+  const fresh = takes.filter((t) => !before.has(`${t.file} ${t.data.made}`));   // newest first
+  if (!fresh.length) return;
+  if (!points.mic) { current = fresh[0].data.set; side = fresh[0].data.speaker; say('New recording: it shows after the points'); return; }
+  if (!fresh.some((t) => fits(t.data))) { say('New recording, for the other choice', false); return; }
+  const t = fresh.find((x) => fits(x.data)), busy = server && ['asked', 'countdown', 'playing'].includes(server.play.phase);
+  current = t.data.set; side = t.data.speaker; estimate = false;
+  if (!ready()) { say('New recording: it shows after the points'); return; }
+  rebuild(); say('New recording');
+  if (state === 'idle' || state === 'back') resume = 'view'; else if (!busy) { go('view'); startReplay(); }
+}
+
+// Why a recording is not on show, in words. '' if there is nothing to explain.
+function whyNot() {
+  const other = takes.filter((t) => !fits(t.data)), rec = server && server.recording;
+  if (!SIM && !server) return 'No connection to SAViS on the laptop, so a new recording cannot arrive. Same Wi-Fi? Is the black window open?';
+  if (rec && rec.phase === 'working') return `The laptop is working on ${rec.note}.`;
+  if (server && server.takes !== loadedMark) return 'A recording is ready on the laptop. Fetching it.';
+  const why = [];
+  if (other.length && !sets().length) why.push(`${other[0].data.name} was made with ${solo ? 'Left and right' : 'One loudspeaker'}. To see it press New points, choose that, then press Saved.`);
+  if (rec && rec.phase === 'failed') why.push(`Not used: ${rec.note}.`);
+  if (unread.length) why.push(`Could not read: ${unread.join(', ')}.`);
+  return why.join(' ');
 }
 
 async function post(body) {
   try {
-    const r = await fetch('/sweep', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    const s = await r.json();
+    const r = await ask('/sweep', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }, 15000), s = r.data || { error: 'no answer' };
     if (r.ok) { server = s; message = ''; } else { message = `Not started: ${s.error}.`; tone(false); }
   } catch (e) { message = 'The SAViS window on the laptop is not answering.'; tone(false); }
   panelDirty = true;
@@ -481,6 +528,7 @@ function drawPanel() {
     if (!reg) {
       title('Nothing measured yet');
       y = text('So there are no spikes. Press Measure to play a sweep and record it.', y, plain, 34);
+      const why = whyNot(); if (why) y = text(why, y + 14, warn, 32);
       if (takes.length && saved.length) y = text(`The last saved recording is from ${when(takes.find((t) => t.data.set === saved[0]).data.made)}. Press Saved to show it, if the mic and loudspeakers have not moved.`, y + 14, '#9aa7b4', 32);
       text('Estimate draws a guess from the walls in grey. No sound is involved.', y + 14, '#9aa7b4', 32);
     } else if (!measured()) {
@@ -674,6 +722,7 @@ function found() {
 function frame(time, xrFrame) {
   try {
     const now = performance.now(), dt = Math.min(0.1, (now - lastFrame) / 1000 || 0.016); lastFrame = now;
+    keepPolling(now);
     if (renderer.xr.isPresenting) {
       readRoom(xrFrame, now); scanStep(now); placeStep(xrFrame, now);
       const touching = TOUCH.includes(state), p = touching && !closing && listening() ? probePoint() : null;
@@ -704,7 +753,6 @@ async function start() {
   try {
     init();
     if (BEEP && !audio) audio = new AudioContext();
-    await loadTakes();
     const session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking', 'plane-detection', 'anchors'] });
     renderer.xr.setReferenceSpaceType('local-floor');
     await renderer.xr.setSession(session);
@@ -725,7 +773,7 @@ async function start() {
       if (state !== 'back') resume = state;
       findPlace('The view was recentred.', finding && !finding.placed ? finding.room : null);
     });
-    session.addEventListener('visibilitychange', () => { dropPinches(); if (session.visibilityState === 'visible') hushUntil = performance.now() + 600; });
+    session.addEventListener('visibilitychange', () => { dropPinches(); pollServer(); if (session.visibilityState === 'visible') hushUntil = performance.now() + 600; });
     session.addEventListener('end', () => {
       renderer.setAnimationLoop(null);
       if (state !== 'back') resume = state;
@@ -741,7 +789,7 @@ async function start() {
 
 /* this screen, no headset: a made-up room, mouse in place of hands */
 async function preview() {
-  document.body.classList.add('sim'); init(); await loadTakes();
+  document.body.classList.add('sim'); init(); await loadTakes().catch(() => {});
   scene.background = new THREE.Color(0x1c2128);
   scanned = boxRoom([-2.5, 0, -2], [2.5, 2.6, 2]);
   points = { mic: [0.7, 1.25, 0.6], left: [-1.3, 1.2, 0.9], right: [-1.1, 1.2, -1.2] };
@@ -757,21 +805,22 @@ async function preview() {
   window.addEventListener('pointerup', (e) => { if (drag && drag.button) { drag.button.act(); panelDirty = true; } drag = null; });
   dom.addEventListener('wheel', (e) => { size = resized(size, 1, Math.exp(-e.deltaY * 0.001)); panelDirty = true; }, { passive: true });
   if (takes.length) { solo = !!takes[0].data.solo; current = takes[0].data.set; side = takes[0].data.speaker; }
-  aim(); rebuild(); go('view'); if (reg) startReplay(); renderer.setAnimationLoop(frame);
+  aim(); rebuild(); pollServer(); go('view'); if (reg) startReplay(); renderer.setAnimationLoop(frame);
 }
 
 /* for the tests */
 window.__savis = {
   get state() { return state; }, get size() { return size; }, get matches() { return matches; }, get take() { return take; }, get reg() { return reg; },
   get message() { return message; }, get settings() { return settings; }, get server() { return server; }, get scanned() { return scanned.length; }, get viewMode() { return viewMode; },
-  get replaying() { return !!replay; }, get points() { return points; }, get hover() { return hover.map((b) => b && b.id); }, get closing() { return closing; }, get handle() { return handle; }, get side() { return side; }, get out() { return out; }, get flash() { return flash && flash.text; },
+  get replaying() { return !!replay; }, get points() { return points; }, get hover() { return hover.map((b) => b && b.id); }, get takes() { return takes.length; }, get place() { return place; }, get whyNot() { return whyNot(); }, get closing() { return closing; }, get handle() { return handle; }, get side() { return side; }, get out() { return out; }, get flash() { return flash && flash.text; },
   // where a button is in the world, so a test can point a hand at it
   button(id) { const b = buttons.find((x) => x.id === id); if (!b) return null; panel.updateMatrixWorld(true); return A(panel.localToWorld(new THREE.Vector3(((b.x + b.w / 2) / 1024 - 0.5) * 0.46, (0.5 - (b.y + b.h / 2) / 900) * 0.46 * 900 / 1024, 0))); },
 };
 
 (async function boot() {
   $('version').textContent = `Page ${VERSION}.`;
-  pollServer();
+  if (!SIM) pollServer();
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) pollServer(); });
   if (SIM) { await preview(); return; }
   if (navigator.xr && await navigator.xr.isSessionSupported('immersive-ar').catch(() => false)) {
     $('start').disabled = false; $('start').onclick = start; status('Ready.');

@@ -24,6 +24,7 @@ import argparse
 import json
 import os
 import re
+import time
 import sys
 import datetime
 
@@ -171,11 +172,23 @@ def make_take(name, ir, fs, t_end_ms=200.0, sweep_band=None, **about):
             "made": datetime.datetime.now().isoformat(timespec="seconds"), **analyse(ir, fs, t_end_ms, sweep_band=sweep_band)}
 
 
+def put(path, text):
+    """Writes a file in one go, so the headset never reads half of it."""
+    with open(path + ".new", "w", encoding="utf-8") as f:
+        f.write(text)
+    for i in range(20):
+        try:
+            return os.replace(path + ".new", path)
+        except PermissionError:                            # Windows: someone is reading it just now
+            if i == 19:
+                raise
+            time.sleep(0.05)
+
+
 def write_take(take, name, folder=TAKES):
     os.makedirs(folder, exist_ok=True)
     file = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") + ".json"
-    with open(os.path.join(folder, file), "w", encoding="utf-8") as f:
-        json.dump(take, f, separators=(",", ":"))
+    put(os.path.join(folder, file), json.dumps(take, separators=(",", ":"), allow_nan=False))
     index = os.path.join(folder, "index.json")
     try:
         with open(index, encoding="utf-8") as f:
@@ -183,8 +196,7 @@ def write_take(take, name, folder=TAKES):
     except (OSError, ValueError, KeyError):
         takes = []
     takes = [{"file": file, "name": name}] + [t for t in takes if t["file"] != file]
-    with open(index, "w", encoding="utf-8") as f:
-        json.dump({"takes": takes}, f, indent=1)
+    put(index, json.dumps({"takes": takes}, indent=1))
     return os.path.join(folder, file)
 
 

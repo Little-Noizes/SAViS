@@ -114,7 +114,11 @@ class Savis:
             json.dump({"runs": self.runs[-30:], "done": self.done}, f, indent=1)
 
     def state(self):
-        return {"savis": True, "address": self.address, "sweep": self.sweep, "play": self.play,
+        try:
+            takes = str(os.stat(os.path.join(self.takes, "index.json")).st_mtime_ns)      # changes with every new take
+        except OSError:
+            takes = ""
+        return {"savis": True, "takes": takes, "address": self.address, "sweep": self.sweep, "play": self.play,
                 "speaker": time.monotonic() - self.speaker_seen < 3, "recording": self.recording,
                 "recordings": os.path.abspath(self.recordings)}
 
@@ -213,7 +217,11 @@ class Savis:
                 take = make_take(name, ir, fs, sweep_band=band, speaker=side, **about)
                 takes.append((take, name if len(pieces) == 1 else f"{name} {side}"))
                 weak = take["direct"]["coherence"] < 0.9 and side != "both"      # two loudspeakers at once have no single direction
-                notes.append(f"{side}: {len(take['arrivals']) - 1} arrivals" + (", but no clear direction: check the channel order" if weak else ""))
+                who = "loudspeaker" if about.get("solo") else side
+                notes.append(f"{who}: {len(take['arrivals']) - 1} arrivals" + (", but no clear direction: check the channel order" if weak else ""))
+            said = side_in_name(name)
+            if said and about.get("sideKnown") and not about.get("solo") and len(pieces) == 1 and said not in pieces:
+                notes.append(f"the file name says {said}, but the sweep was played from {next(iter(pieces))}")
             for take, file in reversed(takes):                                   # all worked, so now they are written
                 write_take(take, file, self.takes)
             self.recording = {"phase": "done", "note": f"{name}. " + "; ".join(notes), "count": count + 1}

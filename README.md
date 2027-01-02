@@ -4,7 +4,7 @@ Shows sound on the real room. A microphone on a stand hears where a loudspeaker'
 how strong and how late. A see-through headset draws that at the mic as a hedgehog, with a line to
 the wall, floor or ceiling that sent each reflection.
 
-Version 0.3.0: **a left and a right loudspeaker**, measured one at a time and both at once. Tested in
+Version 0.3.1: **a left and a right loudspeaker**, measured one at a time and both at once. Tested in
 a Quest 3 emulator with simulated recordings. Not yet checked against a real recording in the room it was made in.
 
 ## Try it
@@ -58,6 +58,10 @@ SAViS takes out the last sweep it played, splits the recording into left, right 
 hedgehog appears. A recording that clearly holds another sweep is refused.
 If you play left and right separately, put `left` or `right` in the file name, or save each
 recording before playing the next sweep.
+
+Taking the headset off while you render is fine: the recording shows when you put it back on. If one
+does not show, the panel says why. To move to a new version and keep what you measured, close SAViS
+and copy `recordings` and `page/takes` from the old folder into the new one.
 
 A finished impulse response also works: put `_IR` in its name, and `left` or `right`. Or run `python tools/make_take.py file_IR.wav`.
 

@@ -274,8 +274,14 @@ def main():
         ok(app.play["out"] == "left" and app.runs[-1]["out"] == "all", "and is what the laptop was asked for. Stopped, it does not count as played")
 
         print("Recording")
+        # the headset is taken off: the request under way never gets an answer (this stopped 0.3.0 for good)
+        dead = []
+        pg.route("**/state", lambda r: dead.append(1) if not dead else r.continue_())
+        pg.wait_for_timeout(1500)
         sf.write(os.path.join(rec, "simulated_(ACN-SN3D-1).wav"), recording(s, played), FS, subtype="PCM_24")
         until("__savis.take && __savis.take.kind === 'measured'", 30000)
+        ok(len(dead) == 1, "a recording shows by itself, even after a request that was never answered")
+        pg.unroute("**/state")
         m = ev("__savis.matches")
         az = ev("__savis.take.direct.az")
         ok(abs(az - TURN) < 3, "direct sound found, with the mic turned away from the loudspeaker", f"{az:.1f} of {TURN:.0f} degrees")
@@ -346,6 +352,20 @@ def main():
         for at in (MIC_TOP, SPK):
             finger_to(at); pinch("left")
         ok(ev("__savis.state") == "view" and ev("__savis.take") is None, "one loudspeaker: two points")
+        ok("made with Left and right" in ev("__savis.whyNot"), "says why the recording is not on show", ev("__savis.whyNot"))
+        pg.wait_for_timeout(300); pg.screenshot(path=os.path.join(shots, "9-why-not.png"))
+        with open(os.path.join(page_dir, "takes", "broken.json"), "w") as f:
+            f.write('{"format": NaN')
+        import json
+        index = os.path.join(page_dir, "takes", "index.json")
+        listed = json.load(open(index))["takes"]
+        savis_server.write_take.__globals__["put"](index, json.dumps({"takes": [{"file": "broken.json", "name": "broken"}] + listed}))
+        until("__savis.whyNot.includes('Could not read: broken')", 15000)
+        ok(ev("__savis.takes") == len(listed), "one that cannot be read is named and does not hide the others")
+        app.runs.append({"settings": app.sweep, "out": "both", "place": ev("__savis.place"), "solo": True})
+        sf.write(os.path.join(rec, "STD_R.wav"), recording(app.sweep, savis_server.sweep_wav(app.sweep, ["left"])), FS, subtype="PCM_24")
+        until("__savis.take && __savis.take.name === 'STD_R'", 20000)
+        ok("STD_R. loudspeaker:" in app.recording["note"], "one loudspeaker: shown, and not called left", app.recording["note"])
 
         print("This screen")
         d = b.new_context(ignore_https_errors=True, viewport={"width": 1280, "height": 760}, device_scale_factor=2).new_page()
